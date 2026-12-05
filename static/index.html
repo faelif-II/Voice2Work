@@ -55,13 +55,11 @@
         <h1 id="hero-heading" class="hero-title">Plan your day, realistically</h1>
         <div class="allocation-bar-wrap">
           <div class="allocation-labels">
-            <span>Manual Blocks</span>
-            <span>AI Planned</span>
-            <span>Open Window (<span id="alloc-window-text">08:00 – 22:00</span>)</span>
+            <span class="alloc-legend-item"><i class="alloc-swatch ai"></i>Time Scheduled</span>
+            <span class="alloc-legend-item"><i class="alloc-swatch free"></i>Free Time Left (<span id="alloc-window-text">08:00 – 22:00</span>)</span>
           </div>
           <div class="allocation-pills">
-            <div id="alloc-manual" class="alloc-seg manual" style="width: 24%;">0%</div>
-            <div id="alloc-ai" class="alloc-seg ai" style="width: 14%;">0%</div>
+            <div id="alloc-booked" class="alloc-seg ai" style="width: 24%;">0% scheduled</div>
             <div id="alloc-free" class="alloc-seg free">Free</div>
           </div>
         </div>

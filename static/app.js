@@ -559,29 +559,23 @@ function bindWakeSleepControls() {
 
 function renderMetricsAndGauge() {
   const totalAwake = Math.max(1, state.totalAwakeMinutes);
-  const manualMin = state.events
-    .filter((e) => e.source !== "ai")
-    .reduce((acc, e) => acc + (e.duration_minutes || 0), 0);
-  const aiMin = state.events
-    .filter((e) => e.source === "ai")
-    .reduce((acc, e) => acc + (e.duration_minutes || 0), 0);
   const doneCount = state.events.filter((e) => e.completed).length;
   const totalCount = state.events.length;
-
-  const manualPct = Math.min(100, Math.round((manualMin / totalAwake) * 100));
-  const aiPct = Math.min(100 - manualPct, Math.round((aiMin / totalAwake) * 100));
   const bookedPct = Math.min(100, Math.round((state.scheduledMinutes / totalAwake) * 100));
 
-  // Hero segmented allocation pills
-  const segManual = $("alloc-manual");
-  const segAi = $("alloc-ai");
+  // Hero segmented allocation pills (Scheduled Time vs Free Time Left)
+  const segBooked = $("alloc-booked");
   const segFree = $("alloc-free");
 
-  segManual.style.width = `${Math.max(manualPct, 12)}%`;
-  segManual.textContent = `${manualPct}%`;
-  segAi.style.width = `${Math.max(aiPct, 10)}%`;
-  segAi.textContent = `${aiPct}%`;
-  segFree.textContent = `${formatDuration(state.availableMinutes)} free`;
+  if (segBooked) {
+    segBooked.style.width = `${Math.max(bookedPct, 18)}%`;
+    segBooked.textContent = `${bookedPct}% booked (${formatDuration(state.scheduledMinutes)})`;
+    segBooked.title = `Total time scheduled: ${formatDuration(state.scheduledMinutes)} (${bookedPct}% of your ${formatDuration(totalAwake)} awake window)`;
+  }
+  if (segFree) {
+    segFree.textContent = `${formatDuration(state.availableMinutes)} free`;
+    segFree.title = `Open unbooked time remaining before your ${state.settings.sleep_time || "22:00"} sleep time`;
+  }
 
   // Hero KPI numbers
   $("kpi-scheduled").textContent = formatHoursShort(state.scheduledMinutes);

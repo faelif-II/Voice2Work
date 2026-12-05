@@ -2567,3 +2567,36 @@ body.phone-view .month-cell {
 .export-item:hover {
   background: var(--surface-soft, rgba(255, 255, 255, 0.08));
 }
+
+
+/* ---------- Allocation Bar Legend Swatches ---------- */
+.alloc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.alloc-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.alloc-swatch.manual {
+  background: var(--obsidian, #18181b);
+}
+html[data-theme="dark"] .alloc-swatch.manual {
+  background: #334155;
+}
+.alloc-swatch.ai {
+  background: var(--accent, #facc15);
+}
+.alloc-swatch.free {
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 2px,
+    var(--hatch-color, rgba(148, 163, 184, 0.5)) 2px,
+    var(--hatch-color, rgba(148, 163, 184, 0.5)) 4px
+  );
+  border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.4));
+}
