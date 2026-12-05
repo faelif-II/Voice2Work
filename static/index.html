@@ -1,1538 +1,456 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Voice2Work — AI Voice-to-Calendar Day Planner</title>
-  <style>
-    :root {
-      --bg: #f6f8fc;
-      --surface: #ffffff;
-      --surface-2: #f1f5f9;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #64748b;
-      --primary: #4f46e5;
-      --primary-hover: #4338ca;
-      --primary-soft: #eef2ff;
-      --emerald: #059669;
-      --emerald-soft: #ecfdf5;
-      --emerald-border: #a7f3d0;
-      --amber: #d97706;
-      --amber-soft: #fffbeb;
-      --amber-border: #fde68a;
-      --red: #dc2626;
-      --red-soft: #fef2f2;
-      --red-border: #fecaca;
-      --radius: 14px;
-      --radius-sm: 9px;
-      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
-    }
-
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-      min-height: 100vh;
-    }
-
-    /* Top Header */
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 30;
-      background: rgba(255, 255, 255, 0.9);
-      backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--border);
-    }
-
-    .topbar-inner {
-      max-width: 1220px;
-      margin: 0 auto;
-      padding: 12px 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .brand-icon {
-      width: 36px;
-      height: 36px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #4f46e5, #7c3aed);
-      color: #fff;
-      display: grid;
-      place-items: center;
-      font-size: 18px;
-      box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
-    }
-
-    .brand h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-    }
-
-    .brand span {
-      display: block;
-      font-size: 12px;
-      color: var(--muted);
-    }
-
-    /* Segmented Day Switcher */
-    .day-switcher {
-      display: inline-flex;
-      background: var(--surface-2);
-      padding: 4px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      gap: 4px;
-    }
-
-    .day-tab {
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-weight: 600;
-      font-size: 13px;
-      padding: 7px 14px;
-      border-radius: 9px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      transition: all 0.15s ease;
-    }
-
-    .day-tab.active {
-      background: var(--surface);
-      color: var(--text);
-      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
-    }
-
-    .badge-count {
-      background: var(--primary-soft);
-      color: var(--primary);
-      font-size: 11px;
-      font-weight: 700;
-      padding: 1px 7px;
-      border-radius: 999px;
-    }
-
-    .header-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .pill-status {
-      font-size: 12px;
-      font-weight: 600;
-      padding: 5px 10px;
-      border-radius: 999px;
-      background: var(--surface-2);
-      color: var(--muted);
-      border: 1px solid var(--border);
-    }
-
-    .pill-status.ok {
-      background: var(--emerald-soft);
-      color: var(--emerald);
-      border-color: var(--emerald-border);
-    }
-
-    /* Settings Drawer */
-    .settings-bar {
-      max-width: 1220px;
-      margin: 0 auto;
-      padding: 12px 20px;
-      border-top: 1px solid var(--border);
-      display: none;
-      flex-wrap: wrap;
-      gap: 14px;
-      align-items: center;
-      background: #fafbff;
-      font-size: 13px;
-    }
-
-    .settings-bar.open { display: flex; }
-
-    .settings-bar label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--muted);
-      font-weight: 500;
-    }
-
-    /* Main Layout */
-    .container {
-      max-width: 1220px;
-      margin: 22px auto 40px;
-      padding: 0 20px;
-      display: grid;
-      grid-template-columns: 1.05fr 1fr;
-      gap: 22px;
-      align-items: start;
-    }
-
-    @media (max-width: 920px) {
-      .container { grid-template-columns: 1fr; }
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      overflow: hidden;
-    }
-
-    .card-header {
-      padding: 16px 20px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .card-header h2 {
-      margin: 0;
-      font-size: 16px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .card-subtitle {
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
-
-    .card-body {
-      padding: 18px 20px;
-    }
-
-    /* Buttons & Inputs */
-    button {
-      font-family: inherit;
-      cursor: pointer;
-    }
-
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-size: 13px;
-      font-weight: 600;
-      padding: 8px 13px;
-      border-radius: var(--radius-sm);
-      transition: all 0.15s ease;
-    }
-
-    .btn:hover { background: var(--surface-2); }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-
-    .btn-primary {
-      background: var(--primary);
-      border-color: var(--primary);
-      color: #fff;
-    }
-    .btn-primary:hover { background: var(--primary-hover); }
-
-    .btn-success {
-      background: var(--emerald);
-      border-color: var(--emerald);
-      color: #fff;
-    }
-    .btn-success:hover { background: #047857; }
-
-    .btn-sm {
-      padding: 5px 9px;
-      font-size: 12px;
-      border-radius: 7px;
-    }
-
-    .btn-ghost {
-      border-color: transparent;
-      background: transparent;
-      color: var(--muted);
-    }
-    .btn-ghost:hover {
-      background: var(--surface-2);
-      color: var(--text);
-    }
-
-    .btn-danger-ghost {
-      border-color: transparent;
-      background: transparent;
-      color: var(--muted);
-    }
-    .btn-danger-ghost:hover {
-      background: var(--red-soft);
-      color: var(--red);
-    }
-
-    input[type="text"],
-    input[type="password"],
-    input[type="time"],
-    select,
-    textarea {
-      font-family: inherit;
-      font-size: 13px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      padding: 8px 10px;
-      color: var(--text);
-      background: var(--surface);
-      outline: none;
-      transition: border-color 0.15s, box-shadow 0.15s;
-    }
-
-    input:focus, select:focus, textarea:focus {
-      border-color: var(--primary);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
-    }
-
-    /* Voice Hero Panel */
-    .voice-hero {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      padding: 14px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #eef2ff 0%, #f5f3ff 100%);
-      border: 1px solid #ddd6fe;
-      margin-bottom: 14px;
-    }
-
-    .mic-btn {
-      width: 54px;
-      height: 54px;
-      border-radius: 50%;
-      border: none;
-      background: var(--primary);
-      color: #fff;
-      font-size: 22px;
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
-      box-shadow: 0 6px 16px rgba(79, 70, 229, 0.35);
-      transition: transform 0.15s, background 0.15s;
-    }
-
-    .mic-btn:hover { transform: scale(1.04); background: var(--primary-hover); }
-
-    .mic-btn.recording {
-      background: var(--red);
-      box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.5);
-      animation: pulse-ring 1.4s infinite;
-    }
-
-    @keyframes pulse-ring {
-      0% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55); }
-      70% { box-shadow: 0 0 0 14px rgba(220, 38, 38, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
-    }
-
-    .voice-meta {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .voice-meta strong {
-      display: block;
-      font-size: 14px;
-    }
-
-    .voice-meta small {
-      color: var(--muted);
-      font-size: 12px;
-      display: block;
-    }
-
-    .transcript-area {
-      width: 100%;
-      min-height: 92px;
-      resize: vertical;
-      margin-bottom: 10px;
-      line-height: 1.5;
-    }
-
-    .presets-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 14px;
-    }
-
-    .preset-chip {
-      font-size: 12px;
-      font-weight: 500;
-      padding: 5px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
-      transition: all 0.15s;
-    }
-
-    .preset-chip:hover {
-      border-color: var(--primary);
-      background: var(--primary-soft);
-      color: var(--primary);
-    }
-
-    .preset-chip.overload {
-      border-color: var(--amber-border);
-      background: var(--amber-soft);
-      color: #92400e;
-    }
-
-    .action-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    /* Realism Verdict Box */
-    .verdict-card {
-      margin-top: 16px;
-      border-radius: 12px;
-      padding: 16px;
-      border: 1.5px solid var(--border);
-      animation: fadeSlide 0.2s ease;
-    }
-
-    @keyframes fadeSlide {
-      from { opacity: 0; transform: translateY(6px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .verdict-card.realistic {
-      background: var(--emerald-soft);
-      border-color: var(--emerald-border);
-    }
-
-    .verdict-card.unrealistic {
-      background: var(--amber-soft);
-      border-color: var(--amber-border);
-    }
-
-    .verdict-header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 10px;
-    }
-
-    .verdict-title {
-      font-size: 15px;
-      font-weight: 700;
-      margin: 0;
-    }
-
-    .verdict-card.realistic .verdict-title { color: #065f46; }
-    .verdict-card.unrealistic .verdict-title { color: #92400e; }
-
-    .verdict-summary {
-      font-size: 13px;
-      color: var(--text);
-      margin: 4px 0 0;
-    }
-
-    .mood-bar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-      font-size: 12px;
-      margin: 10px 0 12px;
-      padding: 8px 10px;
-      background: rgba(255, 255, 255, 0.72);
-      border-radius: 8px;
-      border: 1px solid rgba(15, 23, 42, 0.06);
-    }
-
-    .mood-pill {
-      font-weight: 700;
-      text-transform: uppercase;
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--primary-soft);
-      color: var(--primary);
-    }
-
-    .meter-wrap {
-      margin: 8px 0 12px;
-    }
-
-    .meter-label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--muted);
-      margin-bottom: 4px;
-    }
-
-    .meter-track {
-      height: 7px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.1);
-      overflow: hidden;
-    }
-
-    .meter-fill {
-      height: 100%;
-      border-radius: 999px;
-      transition: width 0.25s ease;
-    }
-
-    /* Interactive Rearrange Task List */
-    .task-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      margin: 12px 0;
-    }
-
-    .task-item {
-      background: #fff;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .task-item.fits {
-      border-left: 4px solid var(--emerald);
-    }
-
-    .task-item.overflow {
-      border-left: 4px solid var(--red);
-      background: #fffafa;
-    }
-
-    .task-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .task-title {
-      font-weight: 600;
-      font-size: 13.5px;
-    }
-
-    .task-slot-badge {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
-
-    .task-slot-badge.ok {
-      background: var(--emerald-soft);
-      color: var(--emerald);
-    }
-
-    .task-slot-badge.bad {
-      background: var(--red-soft);
-      color: var(--red);
-    }
-
-    .task-controls {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: wrap;
-      font-size: 12px;
-      color: var(--muted);
-    }
-
-    .duration-stepper {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      background: var(--surface-2);
-      padding: 2px 4px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-    }
-
-    .duration-stepper button {
-      border: none;
-      background: #fff;
-      width: 22px;
-      height: 22px;
-      border-radius: 5px;
-      font-weight: 700;
-      color: var(--text);
-      line-height: 1;
-    }
-
-    .duration-stepper button:hover {
-      background: var(--primary-soft);
-      color: var(--primary);
-    }
-
-    .duration-stepper span {
-      min-width: 40px;
-      text-align: center;
-      font-weight: 600;
-      color: var(--text);
-    }
-
-    .verdict-cta {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-top: 12px;
-    }
-
-    /* Calendar Column */
-    .quick-add-form {
-      display: grid;
-      grid-template-columns: 1.4fr auto auto auto;
-      gap: 8px;
-      padding: 12px 20px;
-      background: #f8fafc;
-      border-bottom: 1px solid var(--border);
-      align-items: center;
-    }
-
-    @media (max-width: 560px) {
-      .quick-add-form { grid-template-columns: 1fr 1fr; }
-      .quick-add-form input[type="text"] { grid-column: span 2; }
-      .quick-add-form button { grid-column: span 2; }
-    }
-
-    .timeline {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .cal-item {
-      display: flex;
-      align-items: flex-start;
-      gap: 12px;
-      padding: 11px 13px;
-      border-radius: 11px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      transition: transform 0.12s, box-shadow 0.12s;
-    }
-
-    .cal-item:hover {
-      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
-    }
-
-    .cal-item.manual {
-      border-left: 4px solid var(--primary);
-    }
-
-    .cal-item.ai_plan {
-      border-left: 4px solid var(--emerald);
-      background: #f7fefb;
-    }
-
-    .cal-item.preview {
-      border: 1.5px dashed var(--emerald);
-      background: var(--emerald-soft);
-    }
-
-    .cal-time {
-      min-width: 96px;
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text);
-      font-variant-numeric: tabular-nums;
-      padding-top: 2px;
-    }
-
-    .cal-time small {
-      display: block;
-      font-weight: 500;
-      color: var(--muted);
-      font-size: 11px;
-    }
-
-    .cal-info {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .cal-title {
-      font-weight: 600;
-      font-size: 14px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .tag {
-      font-size: 10px;
-      font-weight: 700;
-      text-transform: uppercase;
-      padding: 2px 6px;
-      border-radius: 5px;
-      letter-spacing: 0.03em;
-    }
-
-    .tag-ai { background: var(--emerald-soft); color: var(--emerald); border: 1px solid var(--emerald-border); }
-    .tag-preview { background: #fff; color: var(--emerald); border: 1px solid var(--emerald-border); }
-    .tag-manual { background: var(--primary-soft); color: var(--primary); }
-
-    .cal-reason {
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
-
-    .cal-actions {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-    }
-
-    .edit-inline {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-top: 8px;
-      padding-top: 8px;
-      border-top: 1px dashed var(--border);
-      align-items: center;
-    }
-
-    .empty-state {
-      text-align: center;
-      padding: 36px 16px;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    /* Toast */
-    .toast {
-      position: fixed;
-      bottom: 22px;
-      right: 22px;
-      background: #0f172a;
-      color: #fff;
-      padding: 11px 16px;
-      border-radius: 10px;
-      font-size: 13px;
-      font-weight: 600;
-      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25);
-      opacity: 0;
-      transform: translateY(10px);
-      pointer-events: none;
-      transition: all 0.2s ease;
-      z-index: 60;
-    }
-
-    .toast.show {
-      opacity: 1;
-      transform: translateY(0);
-    }
-
-    .upload-hidden { display: none; }
-  </style>
+  <title>Voice2Work AI — Smart Voice-to-Calendar Planner</title>
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- Sticky Top Bar -->
+  <!-- Sticky Top Pill Navigation Bar -->
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-icon">🎙️</div>
-        <div>
-          <h1>Voice2Work</h1>
-          <span>AI Voice-to-Calendar Day Planner</span>
+      <div class="brand-pill">
+        <div class="brand-dot" aria-hidden="true">⚡</div>
+        <span class="brand-name">Voice2Work</span>
+      </div>
+
+      <nav class="nav-pills" aria-label="Day navigation">
+        <button id="nav-today" class="nav-pill active" type="button">
+          Today <span id="count-today" class="pill-count">0</span>
+        </button>
+        <button id="nav-tomorrow" class="nav-pill" type="button">
+          Tomorrow <span id="count-tomorrow" class="pill-count">0</span>
+        </button>
+        <div class="date-nav-inline">
+          <button id="prev-day-btn" class="date-arrow" type="button" title="Previous day">‹</button>
+          <input id="date-picker" class="date-picker-input" type="date" aria-label="Choose date" />
+          <button id="next-day-btn" class="date-arrow" type="button" title="Next day">›</button>
         </div>
-      </div>
+      </nav>
 
-      <div class="day-switcher" role="tablist" aria-label="Select planning day">
-        <button id="tabToday" class="day-tab active" type="button" role="tab">
-          Today <span id="countToday" class="badge-count">0</span>
+      <div class="topbar-right">
+        <span id="ai-status-chip" class="status-chip">
+          <span class="dot"></span>
+          <span id="ai-status-text">Checking AI…</span>
+        </span>
+        <button id="theme-toggle-btn" class="theme-toggle" type="button" aria-label="Toggle dark or light mode">
+          <span id="theme-icon">🌙</span>
+          <span id="theme-label">Dark Mode</span>
         </button>
-        <button id="tabTomorrow" class="day-tab" type="button" role="tab">
-          Tomorrow <span id="countTomorrow" class="badge-count">0</span>
+        <button id="open-settings-btn" class="icon-circle-btn" type="button" title="API Key & Wake/Sleep Settings">
+          ⚙️
         </button>
       </div>
-
-      <div class="header-actions">
-        <span id="engineBadge" class="pill-status">Local AI Mode</span>
-        <button id="toggleSettingsBtn" class="btn btn-sm" type="button">⚙️ Settings</button>
-      </div>
-    </div>
-
-    <!-- Collapsible Settings Bar -->
-    <div id="settingsBar" class="settings-bar">
-      <label>
-        Plan from:
-        <input id="currentTimeInput" type="time" value="09:00" />
-      </label>
-      <label>
-        Whisper Model:
-        <select id="whisperModelSelect">
-          <option value="base" selected>base (balanced)</option>
-          <option value="tiny">tiny (fastest)</option>
-          <option value="small">small (most accurate)</option>
-        </select>
-      </label>
-      <label>
-        Gemini API Key (optional BYOK):
-        <input id="geminiKeyInput" type="password" placeholder="Uses .env if set, else local AI" size="28" />
-      </label>
     </div>
   </header>
 
-  <!-- Main 2-Column Workspace -->
-  <main class="container">
-    <!-- LEFT COLUMN: Visual Day Calendar -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 id="calendarHeading">📅 Today's Calendar</h2>
-          <div id="calendarSub" class="card-subtitle">Add events manually or preview &amp; commit an AI voice plan</div>
+  <!-- Main Dashboard Shell -->
+  <main class="shell">
+    <!-- Hero Greeting & Crextio Segmented Allocation Strip -->
+    <section class="hero-strip">
+      <div class="hero-left">
+        <h1 id="hero-heading" class="hero-title">Plan your day, realistically</h1>
+        <div class="allocation-bar-wrap">
+          <div class="allocation-labels">
+            <span>Manual Blocks</span>
+            <span>AI Planned</span>
+            <span>Open Window (<span id="alloc-window-text">08:00 – 22:00</span>)</span>
+          </div>
+          <div class="allocation-pills">
+            <div id="alloc-manual" class="alloc-seg manual" style="width: 24%;">0%</div>
+            <div id="alloc-ai" class="alloc-seg ai" style="width: 14%;">0%</div>
+            <div id="alloc-free" class="alloc-seg free">Free</div>
+          </div>
         </div>
-        <button id="resetCalBtn" class="btn btn-sm" type="button" title="Reset this day to demo events">↺ Reset Day</button>
       </div>
 
-      <!-- Quick Manual Add Event Form -->
-      <form id="quickAddForm" class="quick-add-form">
-        <input id="evTitle" type="text" placeholder="Add manual event (e.g. Dentist, Gym)..." required />
-        <input id="evStart" type="time" value="11:00" required />
-        <input id="evEnd" type="time" value="12:00" required />
-        <button class="btn btn-primary btn-sm" type="submit">+ Add</button>
-      </form>
-
-      <div class="card-body">
-        <div id="calendarTimeline" class="timeline">
-          <div class="empty-state">Loading schedule...</div>
+      <div class="hero-kpis">
+        <div class="kpi-item">
+          <span id="kpi-scheduled" class="kpi-value">0h</span>
+          <span class="kpi-label">📅 Scheduled</span>
+        </div>
+        <div class="kpi-item">
+          <span id="kpi-free" class="kpi-value">0h</span>
+          <span class="kpi-label">✨ Free Left</span>
+        </div>
+        <div class="kpi-item">
+          <span id="kpi-done" class="kpi-value">0/0</span>
+          <span class="kpi-label">✅ Completed</span>
         </div>
       </div>
     </section>
 
-    <!-- RIGHT COLUMN: AI Voice & Text Planner + Realism Check -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2>✨ AI Day Planner</h2>
-          <div class="card-subtitle">Speak or type your tasks — we'll check if it's realistic before adding</div>
+    <!-- Bento Grid Workspace -->
+    <section class="bento-grid">
+      <!-- LEFT BENTO COLUMN: Capacity Gauge + Wake/Sleep + Visual Hourly Calendar -->
+      <div class="bento-col">
+        <div class="bento-subgrid">
+          <!-- Widget A: Radial Day Capacity Gauge -->
+          <article class="bento-card gauge-card">
+            <div class="bento-card-header">
+              <div>
+                <h2 class="bento-card-title">Day Capacity</h2>
+                <div class="bento-card-sub">Live load inside your awake hours</div>
+              </div>
+              <span id="capacity-badge" class="engine-badge">Balanced</span>
+            </div>
+
+            <div class="gauge-center">
+              <svg class="gauge-svg" viewBox="0 0 180 180" aria-hidden="true">
+                <circle class="gauge-ticks" cx="90" cy="90" r="72"></circle>
+                <circle
+                  id="gauge-arc"
+                  class="gauge-progress"
+                  cx="90"
+                  cy="90"
+                  r="72"
+                  stroke-dasharray="452.39"
+                  stroke-dashoffset="452.39"
+                ></circle>
+              </svg>
+              <div class="gauge-readout">
+                <strong id="gauge-pct">0%</strong>
+                <span id="gauge-sub">Booked today</span>
+              </div>
+            </div>
+
+            <div class="gauge-footer">
+              <span>Awake Window: <strong id="gauge-window">14h</strong></span>
+              <span>Free Slots: <strong id="gauge-slots">0</strong></span>
+            </div>
+          </article>
+
+          <!-- Widget B: Wake-Up & Sleep Schedule + Quick Manual Add -->
+          <article class="bento-card">
+            <div class="bento-card-header">
+              <div>
+                <h2 class="bento-card-title">Wake &amp; Sleep Hours</h2>
+                <div class="bento-card-sub">AI never schedules outside your rest hours</div>
+              </div>
+            </div>
+
+            <div class="wake-sleep-grid">
+              <div class="time-tile">
+                <label for="quick-wake-time">🌅 Wake Up</label>
+                <input id="quick-wake-time" type="time" value="08:00" />
+              </div>
+              <div class="time-tile">
+                <label for="quick-sleep-time">🌙 Sleep Time</label>
+                <input id="quick-sleep-time" type="time" value="22:00" />
+              </div>
+            </div>
+
+            <div class="buffer-row">
+              <span>☕ Break buffer between tasks</span>
+              <select id="quick-buffer-select" aria-label="Break buffer minutes">
+                <option value="0">0 min</option>
+                <option value="5">5 min</option>
+                <option value="10" selected>10 min</option>
+                <option value="15">15 min</option>
+                <option value="20">20 min</option>
+                <option value="30">30 min</option>
+              </select>
+            </div>
+
+            <div class="wake-actions">
+              <button id="open-manual-btn" class="btn btn-dark" type="button" style="flex:1;">
+                ➕ Add Manual Event
+              </button>
+              <button id="reset-demo-btn" class="btn btn-sm" type="button" title="Reset this day to sample demo events">
+                ↺ Demo
+              </button>
+              <button id="clear-day-btn" class="btn btn-ghost btn-sm" type="button" title="Clear all events for this day">
+                🗑
+              </button>
+            </div>
+          </article>
         </div>
-        <div>
-          <input id="audioFileInput" class="upload-hidden" type="file" accept="audio/*" />
-          <button id="uploadAudioTrigger" class="btn btn-sm" type="button" title="Transcribe a pre-recorded audio file">📁 Upload Audio</button>
-        </div>
+
+        <!-- Visual Hourly Day Timeline -->
+        <article class="bento-card timeline-card">
+          <div class="bento-card-header">
+            <div>
+              <h2 id="timeline-heading" class="bento-card-title">📅 Today's Schedule</h2>
+              <div class="bento-card-sub">Click any block to edit, reschedule, move to Tomorrow, or delete</div>
+            </div>
+            <div class="timeline-toolbar">
+              <button id="timeline-add-btn" class="btn btn-sm btn-accent" type="button">+ New Block</button>
+            </div>
+          </div>
+
+          <div class="timeline-scroll" id="timeline-scroll">
+            <div class="timeline-grid" id="timeline-grid"></div>
+          </div>
+        </article>
       </div>
 
-      <div class="card-body">
-        <!-- Voice Record Hero -->
-        <div class="voice-hero">
-          <button id="recordBtn" class="mic-btn" type="button" title="Start or stop voice recording">🎤</button>
-          <div class="voice-meta">
-            <strong id="recordLabel">Tap mic to speak your plan</strong>
-            <small id="statusText">Or type below / click a demo scenario to test instantly.</small>
+      <!-- RIGHT BENTO COLUMN: 3D Glowing AI Voice Orb + Obsidian Checklist -->
+      <div class="bento-col">
+        <!-- Card 1: 3D Glowing AI Voice Orb Assistant -->
+        <article class="bento-card orb-card">
+          <button id="orb-mic-btn" class="orb-button" type="button" aria-label="Tap to speak your day plan">
+            <div class="orb-sphere">
+              <span id="orb-icon">🎙️</span>
+            </div>
+          </button>
+
+          <h2 id="orb-heading" class="orb-heading">What's your plan for Today?</h2>
+          <p id="orb-status" class="orb-status">
+            Tap the orb to speak — Gemini transcribes your voice, senses energy &amp; checks realism.
+          </p>
+
+          <div class="quick-prompts">
+            <button type="button" class="prompt-chip" id="demo-tired-btn">😴 Tired Student</button>
+            <button type="button" class="prompt-chip" id="demo-realistic-btn">✅ Realistic Plan</button>
+            <button type="button" class="prompt-chip" id="demo-overbooked-btn">🔥 Overbooked Test</button>
           </div>
-        </div>
 
-        <!-- Quick Demo Presets -->
-        <div class="presets-row">
-          <button type="button" class="preset-chip" data-text="Damn yesterday was quite tiring, today I still need to do my homework for math and physics">
-            😴 Tired Student (Realistic)
-          </button>
-          <button type="button" class="preset-chip" data-text="Oh shoot I forgot I have to submit my project slides before 5pm today, and also buy groceries later">
-            ⏰ Urgent Deadline
-          </button>
-          <button type="button" class="preset-chip overload" data-text="Today I need to write a 3 hour essay, code the hackathon backend for 3 hours, edit the demo video for 2 hours, hit the gym for 1 hour, and buy groceries before 6pm">
-            🔥 Overbooked Day (Rearrange Demo)
-          </button>
-        </div>
+          <div class="prompt-composer">
+            <textarea
+              id="transcript-input"
+              placeholder="Speak or type naturally... e.g. 'I need to finish math & physics homework, email Prof Tan, and hit the gym for 1 hour before dinner'"
+            ></textarea>
 
-        <!-- Transcript Textarea -->
-        <textarea
-          id="transcriptBox"
-          class="transcript-area"
-          placeholder="Example: 'Tomorrow I want to finish my calculus homework, email Prof Tan, and hit the gym for 1 hour...'"
-        ></textarea>
+            <div class="composer-footer">
+              <div class="composer-tools">
+                <input id="audio-file-input" class="hidden" type="file" accept="audio/*" />
+                <button id="upload-audio-btn" class="tool-pill" type="button" title="Upload pre-recorded voice memo">
+                  📁 Audio
+                </button>
+                <button id="composer-mic-btn" class="tool-pill" type="button">
+                  🎤 Record
+                </button>
+              </div>
+              <button id="generate-plan-btn" class="btn btn-dark btn-sm" type="button">
+                ✨ Plan &amp; Check Realism
+              </button>
+            </div>
+          </div>
+        </article>
 
-        <div class="action-row">
-          <button id="generatePlanBtn" class="btn btn-primary" type="button">⚡ Check Realism &amp; Generate Plan</button>
-          <button id="clearPlanBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
-        </div>
-
-        <!-- Realism Verdict & Interactive Rearrange Panel -->
-        <div id="verdictContainer"></div>
+        <!-- Card 2: Signature Obsidian Active Checklist Card -->
+        <article class="obsidian-card">
+          <div class="obsidian-header">
+            <h3>Day Checklist</h3>
+            <span id="checklist-counter" class="obsidian-counter">0/0</span>
+          </div>
+          <div id="checklist-items" class="checklist-items">
+            <div style="font-size:13px; color:var(--obsidian-muted); padding:10px 0;">
+              No tasks scheduled yet.
+            </div>
+          </div>
+        </article>
       </div>
     </section>
   </main>
 
-  <div id="toast" class="toast"></div>
+  <!-- MODAL 1: AI Realism Check, Confirmation & Rearrangement -->
+  <div id="review-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="review-title">
+    <div class="modal-backdrop" id="review-backdrop"></div>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span id="review-engine-badge" class="engine-badge">✨ Gemini AI</span>
+          <h2 id="review-title">AI Realism Check</h2>
+        </div>
+        <button id="close-review-btn" class="icon-circle-btn" type="button" aria-label="Close">✕</button>
+      </div>
 
-  <script src="/static/recorder.js"></script>
-  <script>
-    // --- App State ---
-    let activeDay = "today";
-    let calendarEvents = [];
-    let currentPlan = null; // Holds latest plan from /api/plan or /api/plan/recheck
-    let editingEventId = null;
+      <!-- Realism Verdict Prompt -->
+      <div id="realism-banner" class="realism-banner ok">
+        <div id="banner-icon" class="realism-banner-icon">✅</div>
+        <div>
+          <h3 id="banner-heading">Plan looks realistic — are you okay with adding it?</h3>
+          <p id="banner-summary"></p>
+        </div>
+      </div>
 
-    // --- DOM Refs ---
-    const tabToday = document.getElementById("tabToday");
-    const tabTomorrow = document.getElementById("tabTomorrow");
-    const countToday = document.getElementById("countToday");
-    const countTomorrow = document.getElementById("countTomorrow");
-    const engineBadge = document.getElementById("engineBadge");
-    const toggleSettingsBtn = document.getElementById("toggleSettingsBtn");
-    const settingsBar = document.getElementById("settingsBar");
-    const currentTimeInput = document.getElementById("currentTimeInput");
-    const whisperModelSelect = document.getElementById("whisperModelSelect");
-    const geminiKeyInput = document.getElementById("geminiKeyInput");
+      <!-- Mood / Energy & Understood Intent Strip -->
+      <div id="intent-strip" class="mood-strip hidden" style="margin-bottom:10px;">
+        <span class="mood-badge" style="background:var(--sky); color:#fff;">🧠 Understood</span>
+        <span id="intent-text"></span>
+      </div>
 
-    const calendarHeading = document.getElementById("calendarHeading");
-    const calendarTimeline = document.getElementById("calendarTimeline");
-    const quickAddForm = document.getElementById("quickAddForm");
-    const evTitle = document.getElementById("evTitle");
-    const evStart = document.getElementById("evStart");
-    const evEnd = document.getElementById("evEnd");
-    const resetCalBtn = document.getElementById("resetCalBtn");
+      <div id="mood-strip" class="mood-strip">
+        <span id="mood-badge" class="mood-badge">NEUTRAL • MEDIUM ENERGY</span>
+        <span id="mood-strategy">Balanced pacing</span>
+      </div>
 
-    const recordBtn = document.getElementById("recordBtn");
-    const recordLabel = document.getElementById("recordLabel");
-    const statusText = document.getElementById("statusText");
-    const transcriptBox = document.getElementById("transcriptBox");
-    const generatePlanBtn = document.getElementById("generatePlanBtn");
-    const clearPlanBtn = document.getElementById("clearPlanBtn");
-    const verdictContainer = document.getElementById("verdictContainer");
-    const audioFileInput = document.getElementById("audioFileInput");
-    const uploadAudioTrigger = document.getElementById("uploadAudioTrigger");
-    const toastEl = document.getElementById("toast");
+      <!-- Capacity Metrics -->
+      <div class="review-metrics">
+        <div class="metric-box">
+          <span>Plan Total</span>
+          <strong id="metric-required">0m</strong>
+        </div>
+        <div class="metric-box">
+          <span>Free Before Sleep</span>
+          <strong id="metric-available">0m</strong>
+        </div>
+        <div id="metric-balance-box" class="metric-box good">
+          <span id="metric-balance-label">Breathing Room</span>
+          <strong id="metric-balance-value">0m</strong>
+        </div>
+      </div>
 
-    // --- Helpers ---
-    function esc(str) {
-      return String(str ?? "").replace(/[&<>"']/g, (m) => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[m]));
-    }
+      <!-- Conflicts & AI Rearrangement Suggestions -->
+      <div id="conflicts-panel" class="conflicts-panel hidden">
+        <h4>⚠️ What needs rearranging to fit your day:</h4>
+        <ul id="conflicts-list"></ul>
+        <div id="suggestions-box" class="suggestions-box hidden">
+          <strong>💡 AI Suggestions:</strong>
+          <ul id="suggestions-list"></ul>
+        </div>
+      </div>
 
-    function hhmmToMin(hhmm) {
-      const [h, m] = hhmm.split(":").map(Number);
-      return h * 60 + m;
-    }
+      <!-- Proposed Schedule Editor -->
+      <div class="review-toolbar">
+        <strong style="font-size:14px;">Proposed Schedule (<span id="review-date-label"></span>)</strong>
+        <button id="autofit-btn" class="btn btn-sm btn-accent" type="button">
+          ✨ Auto-Fit Into Free Slots
+        </button>
+      </div>
 
-    function formatDuration(mins) {
-      if (mins < 60) return `${mins}m`;
-      const h = Math.floor(mins / 60);
-      const m = mins % 60;
-      return m ? `${h}h ${m}m` : `${h}h`;
-    }
+      <div id="proposed-tasks-list" class="proposed-list"></div>
 
-    function dayLabel(day = activeDay) {
-      return day === "tomorrow" ? "Tomorrow" : "Today";
-    }
+      <!-- Deferred to Tomorrow Staging Tray -->
+      <div id="deferred-tray" class="deferred-tray hidden">
+        <strong style="font-size:12.5px;">📅 Moving to Tomorrow (<span id="deferred-count">0</span>)</strong>
+        <span style="font-size:11.5px; color:var(--text-muted); margin-left:6px;">
+          Auto-scheduled for Tomorrow when you confirm.
+        </span>
+        <div id="deferred-chips" class="deferred-chips"></div>
+      </div>
 
-    let toastTimer = null;
-    function showToast(msg) {
-      toastEl.textContent = msg;
-      toastEl.classList.add("show");
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => toastEl.classList.remove("show"), 3200);
-    }
+      <div class="modal-footer">
+        <button id="cancel-review-btn" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="commit-plan-btn" class="btn btn-success" type="button">
+          ✅ Yes, Add Plan to Calendar
+        </button>
+      </div>
+    </div>
+  </div>
 
-    // --- Settings & Config ---
-    toggleSettingsBtn.addEventListener("click", () => {
-      settingsBar.classList.toggle("open");
-    });
+  <!-- MODAL 2: Manual Add / Edit Calendar Event -->
+  <div id="event-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="event-modal-title">
+    <div class="modal-backdrop" id="event-backdrop"></div>
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h2 id="event-modal-title">Add Manual Event</h2>
+        <button id="close-event-btn" class="icon-circle-btn" type="button" aria-label="Close">✕</button>
+      </div>
 
-    async function loadConfig() {
-      try {
-        const res = await fetch("/api/config");
-        const cfg = await res.json();
-        if (cfg.has_env_gemini_key) {
-          engineBadge.textContent = "✨ Gemini (.env) Ready";
-          engineBadge.classList.add("ok");
-        }
-      } catch (_) {}
-    }
+      <form id="event-form" class="form-grid" autocomplete="off">
+        <input id="event-id-input" type="hidden" />
+        <div>
+          <label class="form-label" for="event-title-input">Event Title</label>
+          <input id="event-title-input" class="field-input" type="text" required placeholder="e.g. Hackathon Pitch Prep" />
+        </div>
 
-    // --- Day Switcher ---
-    function switchDay(day) {
-      if (activeDay === day) return;
-      activeDay = day;
-      currentPlan = null;
-      editingEventId = null;
-      tabToday.classList.toggle("active", day === "today");
-      tabTomorrow.classList.toggle("active", day === "tomorrow");
-      calendarHeading.textContent = `📅 ${dayLabel()}'s Calendar`;
-      currentTimeInput.value = day === "tomorrow" ? "08:00" : "09:00";
-      verdictContainer.innerHTML = "";
-      loadCalendar();
-    }
-
-    tabToday.addEventListener("click", () => switchDay("today"));
-    tabTomorrow.addEventListener("click", () => switchDay("tomorrow"));
-
-    // --- Calendar API & Rendering ---
-    async function loadCalendar() {
-      const res = await fetch(`/api/calendar?day=${activeDay}`);
-      const data = await res.json();
-      calendarEvents = data.events || [];
-      updateCounts(data.counts);
-      renderCalendar();
-    }
-
-    function updateCounts(counts) {
-      if (!counts) return;
-      countToday.textContent = counts.today ?? 0;
-      countTomorrow.textContent = counts.tomorrow ?? 0;
-    }
-
-    function renderCalendar() {
-      // Combine actual calendar events + any proposed preview tasks from currentPlan
-      const previewTasks = (currentPlan && currentPlan.scheduled_tasks) ? currentPlan.scheduled_tasks : [];
-      const merged = [
-        ...calendarEvents.map((ev) => ({ ...ev, _kind: ev.source === "ai_plan" ? "ai_plan" : "manual" })),
-        ...previewTasks.map((t) => ({ ...t, _kind: "preview" })),
-      ].sort((a, b) => hhmmToMin(a.start) - hhmmToMin(b.start));
-
-      if (!merged.length) {
-        calendarTimeline.innerHTML = `
-          <div class="empty-state">
-            No events scheduled for ${dayLabel()} yet.<br/>
-            Add one above or use the AI Voice Planner on the right!
-          </div>`;
-        return;
-      }
-
-      const otherDay = activeDay === "today" ? "tomorrow" : "today";
-      const otherLabel = dayLabel(otherDay);
-
-      calendarTimeline.innerHTML = merged.map((item) => {
-        const dur = hhmmToMin(item.end) - hhmmToMin(item.start);
-        if (item._kind === "preview") {
-          return `
-            <div class="cal-item preview">
-              <div class="cal-time">${esc(item.start)} – ${esc(item.end)}<small>${formatDuration(dur)}</small></div>
-              <div class="cal-info">
-                <div class="cal-title">
-                  ${esc(item.title)}
-                  <span class="tag tag-preview">Proposed AI Plan</span>
-                </div>
-                <div class="cal-reason">↳ ${esc(item.reason || "Fits open slot")}</div>
-              </div>
-            </div>
-          `;
-        }
-
-        const isEditing = editingEventId === item.id;
-        const tagHtml = item._kind === "ai_plan"
-          ? `<span class="tag tag-ai">✨ AI Added</span>`
-          : `<span class="tag tag-manual">Manual</span>`;
-
-        return `
-          <div class="cal-item ${item._kind}">
-            <div class="cal-time">${esc(item.start)} – ${esc(item.end)}<small>${formatDuration(dur)}</small></div>
-            <div class="cal-info">
-              <div class="cal-title">${esc(item.title)} ${tagHtml}</div>
-              ${isEditing ? `
-                <div class="edit-inline">
-                  <input id="editTitle_${item.id}" type="text" value="${esc(item.title)}" style="flex:1; min-width:120px;" />
-                  <input id="editStart_${item.id}" type="time" value="${esc(item.start)}" />
-                  <span>–</span>
-                  <input id="editEnd_${item.id}" type="time" value="${esc(item.end)}" />
-                  <button class="btn btn-primary btn-sm" type="button" onclick="saveEventEdit('${item.id}')">Save</button>
-                  <button class="btn btn-sm" type="button" onclick="moveEventToOtherDay('${item.id}', '${otherDay}')">Move to ${otherLabel}</button>
-                  <button class="btn btn-ghost btn-sm" type="button" onclick="cancelEventEdit()">Cancel</button>
-                </div>
-              ` : ""}
-            </div>
-            <div class="cal-actions">
-              <button class="btn btn-ghost btn-sm" type="button" title="Reschedule or move event" onclick="startEventEdit('${item.id}')">✏️</button>
-              <button class="btn btn-danger-ghost btn-sm" type="button" title="Delete event" onclick="deleteEvent('${item.id}')">✕</button>
-            </div>
+        <div class="form-row-2">
+          <div>
+            <label class="form-label" for="event-date-input">Date</label>
+            <input id="event-date-input" class="field-input" type="date" required />
           </div>
-        `;
-      }).join("");
-    }
-
-    window.startEventEdit = function(id) {
-      editingEventId = editingEventId === id ? null : id;
-      renderCalendar();
-    };
-
-    window.cancelEventEdit = function() {
-      editingEventId = null;
-      renderCalendar();
-    };
-
-    window.saveEventEdit = async function(id) {
-      const title = document.getElementById(`editTitle_${id}`).value.trim();
-      const start = document.getElementById(`editStart_${id}`).value;
-      const end = document.getElementById(`editEnd_${id}`).value;
-
-      const res = await fetch(`/api/calendar/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ day: activeDay, title, start, end }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        showToast(err.detail || "Invalid time range");
-        return;
-      }
-      const data = await res.json();
-      editingEventId = null;
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      if (currentPlan) {
-        await recheckCurrentPlan();
-      } else {
-        renderCalendar();
-      }
-      showToast("Event rescheduled");
-    };
-
-    window.moveEventToOtherDay = async function(id, targetDay) {
-      const res = await fetch(`/api/calendar/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ day: activeDay, target_day: targetDay }),
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      editingEventId = null;
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      if (currentPlan) {
-        await recheckCurrentPlan();
-      } else {
-        renderCalendar();
-      }
-      showToast(`Moved event to ${dayLabel(targetDay)}`);
-    };
-
-    window.deleteEvent = async function(id) {
-      const res = await fetch(`/api/calendar/${id}?day=${activeDay}`, { method: "DELETE" });
-      if (!res.ok) return;
-      const data = await res.json();
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      if (currentPlan) {
-        await recheckCurrentPlan();
-      } else {
-        renderCalendar();
-      }
-      showToast("Event removed");
-    };
-
-    quickAddForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const res = await fetch("/api/calendar", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          day: activeDay,
-          title: evTitle.value.trim() || "Busy Block",
-          start: evStart.value,
-          end: evEnd.value,
-          source: "manual",
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        showToast(err.detail || "Could not add event");
-        return;
-      }
-      const data = await res.json();
-      evTitle.value = "";
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      if (currentPlan) {
-        await recheckCurrentPlan();
-      } else {
-        renderCalendar();
-      }
-      showToast(`Added to ${dayLabel()}'s calendar`);
-    });
-
-    resetCalBtn.addEventListener("click", async () => {
-      const res = await fetch(`/api/calendar/reset?day=${activeDay}`, { method: "POST" });
-      const data = await res.json();
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      if (currentPlan) {
-        await recheckCurrentPlan();
-      } else {
-        renderCalendar();
-      }
-      showToast(`${dayLabel()}'s calendar reset`);
-    });
-
-    // --- Voice Recorder ---
-    const recorder = new VoiceToTextRecorder({
-      onTranscriptUpdate: ({ fullText }) => {
-        transcriptBox.value = fullText;
-      },
-      onStateChange: (isRecording) => {
-        recordBtn.classList.toggle("recording", isRecording);
-        recordBtn.textContent = isRecording ? "⏹️" : "🎤";
-        recordLabel.textContent = isRecording ? "Listening... tap to stop & plan" : "Tap mic to speak your plan";
-        if (isRecording) {
-          statusText.textContent = "Live preview active; AI transcription & realism check runs on stop.";
-        }
-      },
-      onAudioReady: async (audioBlob, previewText) => {
-        statusText.textContent = "Transcribing & checking calendar realism...";
-        try {
-          const result = await recorder.transcribeAudioBlob(audioBlob, {
-            filename: "mic_recording.webm",
-            geminiApiKey: geminiKeyInput.value.trim() || null,
-            modelSize: whisperModelSelect.value,
-            autoPlan: true,
-            currentTime: currentTimeInput.value || "09:00",
-            day: activeDay,
-          });
-          if (result.transcript) transcriptBox.value = result.transcript;
-          if (result.plan) {
-            currentPlan = result.plan;
-            renderPlanVerdict();
-            renderCalendar();
-          }
-          statusText.textContent = `Transcribed via ${result.engine}`;
-        } catch (err) {
-          statusText.textContent = `Audio model unavailable (${err.message}) — using live transcript.`;
-          if (previewText) {
-            transcriptBox.value = previewText;
-            runPlanner();
-          }
-        }
-      },
-      onError: (msg) => {
-        statusText.textContent = msg;
-      },
-    });
-
-    recordBtn.addEventListener("click", () => recorder.toggle());
-
-    // Upload pre-recorded audio
-    uploadAudioTrigger.addEventListener("click", () => audioFileInput.click());
-    audioFileInput.addEventListener("change", async () => {
-      const file = audioFileInput.files[0];
-      if (!file) return;
-      statusText.textContent = `Transcribing ${file.name}...`;
-      try {
-        const result = await recorder.transcribeAudioBlob(file, {
-          filename: file.name,
-          geminiApiKey: geminiKeyInput.value.trim() || null,
-          modelSize: whisperModelSelect.value,
-          autoPlan: true,
-          currentTime: currentTimeInput.value || "09:00",
-          day: activeDay,
-        });
-        transcriptBox.value = result.transcript || "";
-        if (result.plan) {
-          currentPlan = result.plan;
-          renderPlanVerdict();
-          renderCalendar();
-        }
-        statusText.textContent = `Transcribed ${file.name} via ${result.engine}`;
-      } catch (err) {
-        statusText.textContent = `Transcription error: ${err.message}`;
-      } finally {
-        audioFileInput.value = "";
-      }
-    });
-
-    // Demo Preset Chips
-    document.querySelectorAll(".preset-chip").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        transcriptBox.value = chip.dataset.text;
-        runPlanner();
-      });
-    });
-
-    // --- AI Planning & Realism Check ---
-    async function runPlanner() {
-      const text = transcriptBox.value.trim();
-      if (!text) {
-        showToast("Speak or type your plan first!");
-        return;
-      }
-      generatePlanBtn.disabled = true;
-      statusText.textContent = `Checking realism against ${dayLabel()}'s calendar...`;
-
-      try {
-        const res = await fetch("/api/plan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            transcript: text,
-            day: activeDay,
-            current_time: currentTimeInput.value || "09:00",
-            gemini_api_key: geminiKeyInput.value.trim() || null,
-          }),
-        });
-        const plan = await res.json();
-        if (!res.ok) throw new Error(plan.detail || "Planning failed");
-
-        currentPlan = plan;
-        renderPlanVerdict();
-        renderCalendar();
-        statusText.textContent = `Plan analyzed (${plan.engine_used === "gemini_byok" ? "Gemini AI" : "Local Rule Engine"})`;
-      } catch (err) {
-        statusText.textContent = `Error: ${err.message}`;
-      } finally {
-        generatePlanBtn.disabled = false;
-      }
-    }
-
-    async function recheckCurrentPlan() {
-      if (!currentPlan) return;
-      const tasks = currentPlan.extracted_tasks || [];
-      if (!tasks.length) {
-        currentPlan = null;
-        verdictContainer.innerHTML = "";
-        renderCalendar();
-        return;
-      }
-      const res = await fetch("/api/plan/recheck", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          day: activeDay,
-          current_time: currentTimeInput.value || "09:00",
-          mood_analysis: currentPlan.mood_analysis,
-          tasks,
-        }),
-      });
-      if (!res.ok) return;
-      const updated = await res.json();
-      currentPlan = { ...currentPlan, ...updated };
-      renderPlanVerdict();
-      renderCalendar();
-    }
-
-    function renderPlanVerdict() {
-      if (!currentPlan) {
-        verdictContainer.innerHTML = "";
-        return;
-      }
-
-      const isRealistic = !!currentPlan.is_realistic;
-      const m = currentPlan.mood_analysis || { mood: "neutral", energy_level: "medium", strategy: "" };
-      const stats = currentPlan.stats || { total_free_min: 0, total_requested_min: 0, utilization_pct: 0 };
-
-      // Build map of scheduled task IDs -> slot info
-      const scheduledMap = new Map();
-      (currentPlan.scheduled_tasks || []).forEach((s) => scheduledMap.set(s.id, s));
-
-      const tasks = currentPlan.extracted_tasks || [];
-      const meterColor = isRealistic ? "#059669" : "#d97706";
-      const fillPct = Math.min(100, stats.utilization_pct || 0);
-
-      verdictContainer.innerHTML = `
-        <div class="verdict-card ${isRealistic ? "realistic" : "unrealistic"}">
-          <div class="verdict-header">
-            <div>
-              <h3 class="verdict-title">
-                ${isRealistic ? "✅ Plan is Realistic!" : "⚠️ Not Realistic — Rearrange to Fit"}
-              </h3>
-              <p class="verdict-summary">${esc(currentPlan.realism_summary)}</p>
-            </div>
-          </div>
-
-          <div class="meter-wrap">
-            <div class="meter-label">
-              <span>Time Needed: ${formatDuration(stats.total_requested_min)}</span>
-              <span>Free Time Left: ${formatDuration(stats.total_free_min)} (${stats.utilization_pct}%)</span>
-            </div>
-            <div class="meter-track">
-              <div class="meter-fill" style="width:${fillPct}%; background:${meterColor};"></div>
-            </div>
-          </div>
-
-          <div class="mood-bar">
-            <span class="mood-pill">${esc(m.mood)} • ${esc(m.energy_level)} energy</span>
-            <span>${esc(m.strategy)}</span>
-          </div>
-
-          <div class="task-list">
-            ${tasks.map((t, idx) => {
-              const slot = scheduledMap.get(t.id);
-              const fits = !!slot;
-              return `
-                <div class="task-item ${fits ? "fits" : "overflow"}">
-                  <div class="task-top">
-                    <span class="task-title">${esc(t.title)}</span>
-                    <span class="task-slot-badge ${fits ? "ok" : "bad"}">
-                      ${fits ? `✓ ${slot.start}–${slot.end}` : "✕ Doesn't fit"}
-                    </span>
-                  </div>
-                  <div class="task-controls">
-                    <div class="duration-stepper">
-                      <button type="button" onclick="adjustTaskDuration(${idx}, -15)" title="Shorten by 15 min">−</button>
-                      <span>${t.duration_min}m</span>
-                      <button type="button" onclick="adjustTaskDuration(${idx}, 15)" title="Extend by 15 min">+</button>
-                    </div>
-                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                      <select onchange="changeTaskPriority(${idx}, this.value)" style="padding:3px 6px; font-size:11px;">
-                        <option value="high" ${t.priority === "high" ? "selected" : ""}>High priority</option>
-                        <option value="medium" ${t.priority === "medium" ? "selected" : ""}>Med priority</option>
-                        <option value="low" ${t.priority === "low" ? "selected" : ""}>Low priority</option>
-                      </select>
-                      ${activeDay === "today" ? `<button class="btn btn-sm" type="button" onclick="deferTaskToTomorrow(${idx})">→ Tomorrow</button>` : ""}
-                      <button class="btn btn-danger-ghost btn-sm" type="button" onclick="removePlannedTask(${idx})" title="Drop task">✕</button>
-                    </div>
-                  </div>
-                </div>
-              `;
-            }).join("")}
-          </div>
-
-          <div class="verdict-cta">
-            ${isRealistic ? `
-              <button class="btn btn-success" type="button" onclick="commitPlanToCalendar()">
-                ✅ Add All ${currentPlan.scheduled_tasks.length} Task(s) to ${dayLabel()}'s Calendar
-              </button>
-            ` : `
-              ${currentPlan.scheduled_tasks.length > 0 ? `
-                <button class="btn btn-primary" type="button" onclick="commitPlanToCalendar()">
-                  Add ${currentPlan.scheduled_tasks.length} Fitting Task(s) Anyway
-                </button>
-              ` : ""}
-              <span style="font-size:12px; color:#92400e; align-self:center;">
-                Tip: Shorten durations, move tasks to Tomorrow, or free up a calendar block on the left.
-              </span>
-            `}
+          <div>
+            <label class="form-label" for="event-cat-input">Category</label>
+            <select id="event-cat-input" class="field-input">
+              <option value="work">Work</option>
+              <option value="study">Study</option>
+              <option value="meeting">Meeting</option>
+              <option value="health">Health</option>
+              <option value="errand">Errand</option>
+              <option value="break">Break</option>
+              <option value="personal" selected>Personal</option>
+            </select>
           </div>
         </div>
-      `;
-    }
 
-    // --- Interactive Rearrangement Handlers ---
-    window.adjustTaskDuration = async function(idx, delta) {
-      const task = currentPlan.extracted_tasks[idx];
-      if (!task) return;
-      task.duration_min = Math.max(15, Math.min(360, task.duration_min + delta));
-      await recheckCurrentPlan();
-    };
+        <div class="form-row-2">
+          <div>
+            <label class="form-label" for="event-start-input">Start Time</label>
+            <input id="event-start-input" class="field-input" type="time" value="11:00" required />
+          </div>
+          <div>
+            <label class="form-label" for="event-end-input">End Time</label>
+            <input id="event-end-input" class="field-input" type="time" value="12:00" required />
+          </div>
+        </div>
 
-    window.changeTaskPriority = async function(idx, newPriority) {
-      const task = currentPlan.extracted_tasks[idx];
-      if (!task) return;
-      task.priority = newPriority;
-      await recheckCurrentPlan();
-    };
+        <div>
+          <label class="form-label" for="event-notes-input">Notes (optional)</label>
+          <input id="event-notes-input" class="field-input" type="text" placeholder="Room, Zoom link, or quick note" />
+        </div>
 
-    window.removePlannedTask = async function(idx) {
-      currentPlan.extracted_tasks.splice(idx, 1);
-      await recheckCurrentPlan();
-    };
+        <div class="modal-footer" style="justify-content:space-between;">
+          <button id="delete-event-btn" class="btn btn-danger-soft btn-sm hidden" type="button">🗑 Delete</button>
+          <div style="display:flex; gap:8px; margin-left:auto;">
+            <button id="cancel-event-btn" class="btn btn-ghost" type="button">Cancel</button>
+            <button type="submit" class="btn btn-dark">Save Event</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
 
-    window.deferTaskToTomorrow = async function(idx) {
-      const [task] = currentPlan.extracted_tasks.splice(idx, 1);
-      if (!task) return;
+  <!-- MODAL 3: API Key & Advanced Settings -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-backdrop" id="settings-backdrop"></div>
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h2 id="settings-title">AI &amp; Schedule Settings</h2>
+        <button id="close-settings-btn" class="icon-circle-btn" type="button" aria-label="Close">✕</button>
+      </div>
 
-      // Auto-slot the deferred task into Tomorrow via /api/plan/recheck + commit
-      try {
-        const checkRes = await fetch("/api/plan/recheck", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            day: "tomorrow",
-            current_time: "08:00",
-            mood_analysis: { mood: "neutral", energy_level: "medium", strategy: "" },
-            tasks: [task],
-          }),
-        });
-        const checkData = await checkRes.json();
-        if (checkData.scheduled_tasks && checkData.scheduled_tasks.length) {
-          const commitRes = await fetch("/api/plan/commit", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ day: "tomorrow", tasks: checkData.scheduled_tasks }),
-          });
-          const commitData = await commitRes.json();
-          updateCounts(commitData.counts);
-          showToast(`Scheduled "${task.title}" on Tomorrow (${checkData.scheduled_tasks[0].start}–${checkData.scheduled_tasks[0].end})`);
-        } else {
-          showToast(`Removed "${task.title}" from Today`);
-        }
-      } catch (_) {
-        showToast(`Moved "${task.title}" off Today`);
-      }
+      <form id="settings-form" class="form-grid">
+        <div class="form-row-2">
+          <div>
+            <label class="form-label" for="modal-wake-time">🌅 Wake-Up Time</label>
+            <input id="modal-wake-time" class="field-input" type="time" required />
+          </div>
+          <div>
+            <label class="form-label" for="modal-sleep-time">🌙 Sleep Time</label>
+            <input id="modal-sleep-time" class="field-input" type="time" required />
+          </div>
+        </div>
 
-      await recheckCurrentPlan();
-    };
+        <div>
+          <label class="form-label" for="modal-buffer">☕ Break Buffer Between Tasks (mins)</label>
+          <input id="modal-buffer" class="field-input" type="number" min="0" max="60" step="5" required />
+        </div>
 
-    window.commitPlanToCalendar = async function() {
-      if (!currentPlan || !currentPlan.scheduled_tasks.length) return;
-      const res = await fetch("/api/plan/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          day: activeDay,
-          tasks: currentPlan.scheduled_tasks,
-        }),
-      });
-      if (!res.ok) {
-        showToast("Failed to add plan to calendar");
-        return;
-      }
-      const data = await res.json();
-      calendarEvents = data.events;
-      updateCounts(data.counts);
-      currentPlan = null;
-      verdictContainer.innerHTML = "";
-      renderCalendar();
-      showToast(`🎉 Added ${data.added_count} task(s) to ${dayLabel()}'s calendar!`);
-    };
+        <div>
+          <label class="form-label" for="gemini-key-input">🔑 Gemini API Key (optional browser override)</label>
+          <input
+            id="gemini-key-input"
+            class="field-input"
+            type="password"
+            placeholder="Leave blank to use .env GEMINI_API_KEY"
+          />
+          <small style="color:var(--text-muted); font-size:11.5px; display:block; margin-top:4px;">
+            Powers Gemini Audio voice recognition, vocal tone detection, and realism reasoning.
+          </small>
+        </div>
 
-    generatePlanBtn.addEventListener("click", runPlanner);
-    clearPlanBtn.addEventListener("click", () => {
-      transcriptBox.value = "";
-      currentPlan = null;
-      verdictContainer.innerHTML = "";
-      renderCalendar();
-    });
+        <div>
+          <label class="form-label" for="plan-from-override">⏱ Demo Start Time Override (optional)</label>
+          <input id="plan-from-override" class="field-input" type="time" />
+          <small style="color:var(--text-muted); font-size:11.5px; display:block; margin-top:4px;">
+            Leave blank to automatically use real clock time for Today and wake-up time for Tomorrow.
+          </small>
+        </div>
 
-    // --- Boot ---
-    loadConfig();
-    loadCalendar();
-  </script>
+        <div class="modal-footer">
+          <button id="cancel-settings-btn" class="btn btn-ghost" type="button">Cancel</button>
+          <button type="submit" class="btn btn-dark">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/recorder.js"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

@@ -149,13 +149,17 @@ class VoiceToTextRecorder {
     return (this.finalTranscript + this.interimTranscript).trim();
   }
 
-  async transcribeAudioBlob(blob, { filename = "recording.webm", geminiApiKey = null, modelSize = "base", autoPlan = true, currentTime = "09:00", day = "today" } = {}) {
+  async transcribeAudioBlob(blob, { filename = "recording.webm", geminiApiKey = null, modelSize = "base", autoPlan = true, targetDate = null, planFromOverride = null } = {}) {
     const formData = new FormData();
     formData.append("audio", blob, filename);
     formData.append("model_size", modelSize);
     formData.append("auto_plan", autoPlan ? "true" : "false");
-    formData.append("current_time", currentTime);
-    formData.append("day", day);
+    if (targetDate) {
+      formData.append("target_date", targetDate);
+    }
+    if (planFromOverride) {
+      formData.append("plan_from_override", planFromOverride);
+    }
     if (geminiApiKey && geminiApiKey.trim()) {
       formData.append("gemini_api_key", geminiApiKey.trim());
     }

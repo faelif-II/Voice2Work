@@ -1,0 +1,104 @@
+{
+  "settings": {
+    "wake_time": "08:00",
+    "sleep_time": "22:00",
+    "buffer_minutes": 10
+  },
+  "events": {
+    "2026-12-05": [
+      {
+        "id": "ev_eecb8a58",
+        "title": "Morning Lecture \u2014 Calculus",
+        "start_time": "09:00",
+        "end_time": "10:30",
+        "duration_minutes": 90,
+        "category": "study",
+        "priority": "high",
+        "notes": "Lecture Theatre 2",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:34:03"
+      },
+      {
+        "id": "ev_a4425d6f",
+        "title": "Lunch Break",
+        "start_time": "12:30",
+        "end_time": "13:30",
+        "duration_minutes": 60,
+        "category": "break",
+        "priority": "low",
+        "notes": "",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:34:03"
+      },
+      {
+        "id": "ev_74d876bd",
+        "title": "Physics Lab Session",
+        "start_time": "14:00",
+        "end_time": "15:30",
+        "duration_minutes": 90,
+        "category": "study",
+        "priority": "high",
+        "notes": "Bring lab worksheet",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:34:02"
+      },
+      {
+        "id": "ev_0bea65d3",
+        "title": "Team Project Sync",
+        "start_time": "17:30",
+        "end_time": "18:30",
+        "duration_minutes": 60,
+        "category": "meeting",
+        "priority": "medium",
+        "notes": "Sync UI & backend",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:33:56"
+      }
+    ],
+    "2026-12-06": [
+      {
+        "id": "ev_973aa2ea",
+        "title": "Morning Standup Sync",
+        "start_time": "09:30",
+        "end_time": "10:15",
+        "duration_minutes": 45,
+        "category": "meeting",
+        "priority": "medium",
+        "notes": "Quick alignment with team",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:21:58"
+      },
+      {
+        "id": "ev_83f05b1b",
+        "title": "Lunch & Recharge",
+        "start_time": "12:30",
+        "end_time": "13:30",
+        "duration_minutes": 60,
+        "category": "break",
+        "priority": "low",
+        "notes": "",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:21:58"
+      },
+      {
+        "id": "ev_1858a936",
+        "title": "Hackathon Mentor Check-in",
+        "start_time": "15:00",
+        "end_time": "16:30",
+        "duration_minutes": 90,
+        "category": "work",
+        "priority": "high",
+        "notes": "Review demo flow & pitch",
+        "source": "manual",
+        "completed": false,
+        "updated_at": "2026-12-05T12:21:58"
+      }
+    ]
+  }
+}

@@ -1,24 +1,65 @@
 """
-Audio transcription module supporting:
-1. Optional BYOK Gemini Audio (gemini-2.5-flash) — high-accuracy transcription
-   PLUS true vocal intonation/tone detection directly from the audio.
-2. Local faster-whisper (free, offline, high-accuracy Whisper on CPU) — handles
-   both live mic recordings (.webm/.ogg) and pre-recorded uploads (.mp3/.wav/.m4a).
+Stage 1: AI Speech-to-Text & Vocal Tone Analysis.
+1. Primary: Google Gemini API (gemini-3.5-flash with automatic fallback to
+   gemini-3.5-flash-lite) — high-accuracy context-aware voice transcription
+   PLUS true vocal intonation/mood/energy detection directly from the audio.
+2. Offline Fallback: local faster-whisper on CPU when no API key is configured
+   or when network is unavailable.
 """
 
 from __future__ import annotations
 
-import base64
-import json
 import mimetypes
+import os
 import tempfile
-import urllib.request
 from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel, Field
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+FALLBACK_GEMINI_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+]
 
 # Lazy-loaded singleton so server startup stays instant
 _whisper_model = None
 _whisper_model_size = None
+
+
+class VocalToneSchema(BaseModel):
+    mood: str = Field(description="One of: tired, stressed, energetic, neutral")
+    energy_level: str = Field(description="One of: low, medium, high")
+    cues: list[str] = Field(
+        default_factory=list,
+        description="Short vocal cues like 'slow pace', 'sighing', 'upbeat tone'",
+    )
+    strategy: str = Field(
+        description="1-sentence scheduling advice based on their voice tone"
+    )
+
+
+class GeminiAudioTranscriptSchema(BaseModel):
+    transcript: str = Field(
+        description="Accurate verbatim transcription with proper punctuation and spelling of casual words like 'gymming', 'homework', 'hackathon'"
+    )
+    vocal_tone: VocalToneSchema
+
+
+def get_gemini_model_candidates(preferred: str | None = None) -> list[str]:
+    """Build ordered list of live Gemini models, avoiding retired models if possible."""
+    raw = (preferred or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
+    candidates: list[str] = []
+    # Retired for new API keys — demote/skip so we don't waste a round-trip
+    retired = {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"}
+    if raw and raw not in retired:
+        candidates.append(raw)
+    for m in FALLBACK_GEMINI_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
 
 
 def _get_whisper_model(model_size: str = "base"):
@@ -26,7 +67,6 @@ def _get_whisper_model(model_size: str = "base"):
     if _whisper_model is None or _whisper_model_size != model_size:
         from faster_whisper import WhisperModel
 
-        # int8 on CPU is fast and lightweight on Windows laptops
         _whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8")
         _whisper_model_size = model_size
     return _whisper_model
@@ -47,7 +87,12 @@ def transcribe_with_whisper(
         model = _get_whisper_model(model_size=model_size)
         kwargs: dict[str, Any] = {
             "beam_size": 5,
-            "vad_filter": True,  # trims silence & reduces hallucinated words
+            "vad_filter": True,
+            # Domain prompt helps Whisper avoid mishearing "gymming" as "dreaming"
+            "initial_prompt": (
+                "Daily schedule planning: homework, studying, gym, gymming, workout, "
+                "meetings, classes, lectures, errands, groceries, coding, hackathon, relaxing."
+            ),
         }
         if language:
             kwargs["language"] = language
@@ -90,59 +135,55 @@ def transcribe_with_gemini_audio(
     api_key: str,
     filename: str = "recording.webm",
     content_type: str | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
-    mime_type = _guess_mime_type(filename, content_type)
-    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+    from google import genai
+    from google.genai import types
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={api_key.strip()}"
-    )
+    mime_type = _guess_mime_type(filename, content_type)
+    client = genai.Client(api_key=api_key.strip())
 
     prompt = (
-        "Transcribe this audio accurately with proper punctuation. "
-        "Also analyze the speaker's actual vocal tone/intonation (pace, fatigue, stress, enthusiasm). "
-        "Return ONLY valid JSON with this schema:\n"
-        '{"transcript": "...", "vocal_tone": {"mood": "tired|stressed|energetic|neutral", '
-        '"energy_level": "low|medium|high", "cues": ["e.g. slow pace", "sighing"], '
-        '"strategy": "1-sentence scheduling advice based on their voice tone"}}'
+        "You are Stage 1 (Speech-to-Text) of an AI personal day planner.\n"
+        "Transcribe the user's spoken audio accurately with proper punctuation. "
+        "Pay close attention to everyday daily-planning vocabulary (e.g., 'gymming', 'gym hard', "
+        "'homework', 'study', 'errands', 'skip activities', 'tomorrow', clock times like '5pm'). "
+        "Do NOT invent words if the audio is silent or unintelligible (return empty string if silent).\n"
+        "Also analyze the speaker's actual vocal tone/intonation (pace, fatigue, stress, enthusiasm) "
+        "to help the downstream scheduler pace their day realistically."
     )
 
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": b64_audio,
-                        }
-                    },
-                ]
+    last_exc: Exception | None = None
+    for candidate in get_gemini_model_candidates(model_name):
+        try:
+            response = client.models.generate_content(
+                model=candidate,
+                contents=[
+                    prompt,
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=GeminiAudioTranscriptSchema,
+                    temperature=0.1,
+                ),
+            )
+            parsed = GeminiAudioTranscriptSchema.model_validate_json(response.text)
+            tone = parsed.vocal_tone.model_dump()
+            tone["source"] = "gemini_audio_intonation"
+
+            return {
+                "transcript": parsed.transcript.strip(),
+                "engine": f"Gemini Audio ({candidate})",
+                "detected_language": None,
+                "vocal_tone": tone,
             }
-        ],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
+        except Exception as exc:
+            last_exc = exc
+            # Only retry next model on 404/model-not-found or transient errors
+            continue
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(raw_text)
-
-    return {
-        "transcript": str(parsed.get("transcript", "")).strip(),
-        "engine": "gemini-2.5-flash (BYOK audio)",
-        "detected_language": None,
-        "vocal_tone": parsed.get("vocal_tone"),
-    }
+    raise last_exc or RuntimeError("All Gemini audio model candidates failed.")
 
 
 def transcribe_audio(
@@ -154,7 +195,7 @@ def transcribe_audio(
 ) -> dict[str, Any]:
     warning = None
 
-    if gemini_api_key and gemini_api_key.strip():
+    if gemini_api_key and gemini_api_key.strip() and not gemini_api_key.strip().startswith("your_"):
         try:
             res = transcribe_with_gemini_audio(
                 audio_bytes=audio_bytes,
@@ -165,7 +206,7 @@ def transcribe_audio(
             res["warning"] = None
             return res
         except Exception as exc:
-            warning = f"Gemini audio transcription failed ({exc}); fell back to local faster-whisper."
+            warning = f"Gemini Audio failed ({type(exc).__name__}: {str(exc)[:120]}); fell back to local faster-whisper."
 
     res = transcribe_with_whisper(
         audio_bytes=audio_bytes,

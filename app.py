@@ -1,78 +1,109 @@
+"""Voice2Work — Unified AI Voice-to-Calendar Day Planner (FastAPI + Gemini API)."""
+
+from __future__ import annotations
+
 import os
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
-from fastapi.responses import HTMLResponse, FileResponse
+from typing import Any
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from planner import generate_action_plan, schedule_tasks_on_calendar, hhmm_to_min
-from transcriber import transcribe_audio
-
-app = FastAPI(title="Voice2Work Backend")
+from planner import (
+    auto_fit_tasks,
+    compute_free_slots,
+    generate_plan,
+    validate_plan,
+)
+from storage import (
+    EventStore,
+    minutes_to_time,
+    parse_time_to_minutes,
+    validate_iso_date,
+)
+from transcriber import get_gemini_model_candidates, transcribe_audio
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "recordings"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
+load_dotenv(BASE_DIR / ".env", override=True)
 
-def _load_dotenv_key(key_name: str = "GEMINI_API_KEY") -> str | None:
-    """Read an env var from OS environment or local .env file without extra deps."""
-    val = os.environ.get(key_name)
-    if val and val.strip():
-        return val.strip()
-    env_path = BASE_DIR / ".env"
-    if env_path.exists():
-        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            if k.strip() == key_name:
-                cleaned = v.strip().strip('"').strip("'")
-                if cleaned:
-                    return cleaned
+app = FastAPI(title="Voice2Work AI — Voice-to-Calendar Day Planner")
+store = EventStore(BASE_DIR / "data" / "calendar.json", seed_demo=True)
+
+
+def _resolve_gemini_key(user_key: str | None = None) -> str | None:
+    """Resolve Gemini API key from request override, OS env, or .env file."""
+    if user_key and user_key.strip():
+        return user_key.strip()
+    load_dotenv(BASE_DIR / ".env", override=True)
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key and not env_key.startswith("your_"):
+        return env_key
     return None
 
 
-def _resolve_gemini_key(user_key: str | None) -> str | None:
-    if user_key and user_key.strip():
-        return user_key.strip()
-    return _load_dotenv_key("GEMINI_API_KEY")
-
-
 # ---------------------------------------------------------------------------
-# Editable Multi-Day Calendar (Today & Tomorrow, in-memory for fast hackathon demos)
+# Pydantic Request Models
 # ---------------------------------------------------------------------------
-DEFAULT_CALENDARS: dict[str, list[dict]] = {
-    "today": [
-        {"id": "ev_1", "title": "Morning Lecture — Calculus", "start": "09:00", "end": "10:30", "source": "manual"},
-        {"id": "ev_2", "title": "Lunch Break", "start": "12:30", "end": "13:30", "source": "manual"},
-        {"id": "ev_3", "title": "Physics Lab Session", "start": "14:00", "end": "16:00", "source": "manual"},
-        {"id": "ev_4", "title": "Team Project Sync", "start": "17:30", "end": "18:30", "source": "manual"},
-    ],
-    "tomorrow": [
-        {"id": "ev_t1", "title": "Standup / Morning Sync", "start": "09:30", "end": "10:00", "source": "manual"},
-        {"id": "ev_t2", "title": "Lunch", "start": "12:30", "end": "13:30", "source": "manual"},
-        {"id": "ev_t3", "title": "CS Tutorial", "start": "15:00", "end": "16:30", "source": "manual"},
-    ],
-}
-
-calendars: dict[str, list[dict]] = {
-    day: [dict(ev) for ev in events] for day, events in DEFAULT_CALENDARS.items()
-}
+class SettingsUpdate(BaseModel):
+    wake_time: str | None = None
+    sleep_time: str | None = None
+    day_start: str | None = None
+    day_end: str | None = None
+    buffer_minutes: int | None = None
 
 
-def _normalize_day(day: str | None) -> str:
-    d = (day or "today").strip().lower()
-    if d not in ("today", "tomorrow"):
-        raise HTTPException(status_code=400, detail="day must be 'today' or 'tomorrow'.")
-    return d
+class EventCreate(BaseModel):
+    date: str | None = None
+    title: str
+    start_time: str
+    end_time: str
+    category: str = "personal"
+    priority: str = "medium"
+    notes: str = ""
+    source: str = "manual"
+    completed: bool = False
 
 
-def _sorted_day_events(day: str) -> list[dict]:
-    return sorted(calendars[day], key=lambda e: hhmm_to_min(e["start"]))
+class EventUpdate(BaseModel):
+    date: str | None = None
+    target_date: str | None = None
+    title: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    category: str | None = None
+    priority: str | None = None
+    notes: str | None = None
+    completed: bool | None = None
+
+
+class PlanGenerateRequest(BaseModel):
+    transcript: str
+    target_date: str | None = None
+    gemini_api_key: str | None = None
+    vocal_tone: dict[str, Any] | None = None
+    plan_from_override: str | None = None
+
+
+class PlanValidateRequest(BaseModel):
+    target_date: str | None = None
+    tasks: list[dict[str, Any]]
+    mood_analysis: dict[str, Any] | None = None
+    plan_from_override: str | None = None
+
+
+class PlanCommitRequest(BaseModel):
+    target_date: str | None = None
+    tasks: list[dict[str, Any]] = []
+    deferred_tomorrow: list[dict[str, Any]] = []
+    force: bool = False
+    plan_from_override: str | None = None
 
 
 class TranscriptPayload(BaseModel):
@@ -80,259 +111,321 @@ class TranscriptPayload(BaseModel):
     filename: str | None = None
 
 
-class CalendarEventCreate(BaseModel):
-    title: str
-    start: str  # "HH:MM"
-    end: str    # "HH:MM"
-    day: str = "today"
-    source: str = "manual"
-
-
-class CalendarEventUpdate(BaseModel):
-    title: str | None = None
-    start: str | None = None
-    end: str | None = None
-    day: str = "today"
-    target_day: str | None = None
-
-
-class PlanRequest(BaseModel):
-    transcript: str
-    day: str = "today"
-    current_time: str = "09:00"
-    gemini_api_key: str | None = None
-    vocal_tone: dict | None = None
-
-
-class RecheckPlanRequest(BaseModel):
-    tasks: list[dict]
-    mood_analysis: dict
-    day: str = "today"
-    current_time: str = "09:00"
-
-
-class CommitPlanRequest(BaseModel):
-    day: str = "today"
-    tasks: list[dict]  # scheduled items with title, start, end
-
-
+# ---------------------------------------------------------------------------
+# Frontend & Health / Config
+# ---------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return FileResponse(BASE_DIR / "static" / "index.html")
 
 
-@app.get("/api/config")
-async def get_config():
-    """Let the frontend know if a server-side .env GEMINI_API_KEY is configured."""
-    return {"has_env_gemini_key": bool(_load_dotenv_key("GEMINI_API_KEY"))}
-
-
-# ---------------------------------------------------------------------------
-# Multi-Day Calendar Endpoints (Today & Tomorrow)
-# ---------------------------------------------------------------------------
-@app.get("/api/calendar")
-async def get_calendar(day: str = Query(default="today")):
-    d = _normalize_day(day)
+@app.get("/api/health")
+async def health():
+    key = _resolve_gemini_key()
+    today_iso = date.today().isoformat()
+    tomorrow_iso = (date.today() + timedelta(days=1)).isoformat()
     return {
-        "day": d,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
+        "status": "ok",
+        "gemini_configured": bool(key),
+        "gemini_model": get_gemini_model_candidates()[0],
+        "today": today_iso,
+        "tomorrow": tomorrow_iso,
+        "settings": store.get_settings(),
+        "counts": store.get_counts([today_iso, tomorrow_iso]),
     }
 
 
-@app.post("/api/calendar")
-async def add_calendar_event(event: CalendarEventCreate):
-    d = _normalize_day(event.day)
+# ---------------------------------------------------------------------------
+# Wake-up & Sleep Time Settings
+# ---------------------------------------------------------------------------
+@app.get("/api/settings")
+async def get_settings():
+    return store.get_settings()
+
+
+@app.put("/api/settings")
+async def update_settings(payload: SettingsUpdate):
     try:
-        s = hhmm_to_min(event.start)
-        e = hhmm_to_min(event.end)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Start and end must be in HH:MM format.")
-    if e <= s:
-        raise HTTPException(status_code=400, detail="End time must be after start time.")
-
-    new_event = {
-        "id": f"ev_{uuid4().hex[:6]}",
-        "title": event.title.strip() or "Busy Block",
-        "start": event.start.strip(),
-        "end": event.end.strip(),
-        "source": event.source if event.source in ("manual", "ai_plan") else "manual",
-    }
-    calendars[d].append(new_event)
-    return {
-        "status": "added",
-        "day": d,
-        "event": new_event,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
-    }
-
-
-@app.put("/api/calendar/{event_id}")
-async def update_calendar_event(event_id: str, update: CalendarEventUpdate):
-    d = _normalize_day(update.day)
-    target_d = _normalize_day(update.target_day) if update.target_day else d
-
-    found = None
-    for ev in calendars[d]:
-        if ev["id"] == event_id:
-            found = ev
-            break
-    if not found:
-        raise HTTPException(status_code=404, detail="Event not found.")
-
-    new_start = (update.start or found["start"]).strip()
-    new_end = (update.end or found["end"]).strip()
-    try:
-        s = hhmm_to_min(new_start)
-        e = hhmm_to_min(new_end)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Start and end must be in HH:MM format.")
-    if e <= s:
-        raise HTTPException(status_code=400, detail="End time must be after start time.")
-
-    found["title"] = (update.title if update.title is not None else found["title"]).strip() or found["title"]
-    found["start"] = new_start
-    found["end"] = new_end
-
-    if target_d != d:
-        calendars[d] = [ev for ev in calendars[d] if ev["id"] != event_id]
-        calendars[target_d].append(found)
-
-    return {
-        "status": "updated",
-        "day": d,
-        "event": found,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
-    }
-
-
-@app.delete("/api/calendar/{event_id}")
-async def delete_calendar_event(event_id: str, day: str = Query(default="today")):
-    d = _normalize_day(day)
-    before = len(calendars[d])
-    calendars[d] = [ev for ev in calendars[d] if ev["id"] != event_id]
-    if len(calendars[d]) == before:
-        raise HTTPException(status_code=404, detail="Event not found.")
-    return {
-        "status": "deleted",
-        "day": d,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
-    }
-
-
-@app.post("/api/calendar/reset")
-async def reset_calendar(day: str = Query(default="today")):
-    d = _normalize_day(day)
-    calendars[d] = [dict(ev) for ev in DEFAULT_CALENDARS[d]]
-    return {
-        "status": "reset",
-        "day": d,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
-    }
-
-
-# ---------------------------------------------------------------------------
-# Voice Transcript -> Calendar-Aware Action Plan + Realism Check Endpoints
-# ---------------------------------------------------------------------------
-@app.post("/api/plan")
-async def create_plan(req: PlanRequest):
-    if not req.transcript.strip():
-        raise HTTPException(status_code=400, detail="Transcript cannot be empty.")
-
-    d = _normalize_day(req.day)
-    effective_start = "08:00" if d == "tomorrow" and req.current_time == "auto" else req.current_time
-    if effective_start == "auto":
-        effective_start = "09:00"
-
-    try:
-        hhmm_to_min(effective_start)
+        return store.update_settings(payload.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    result = generate_action_plan(
-        transcript=req.transcript,
-        calendar_events=calendars[d],
-        current_time_hhmm=effective_start,
-        gemini_api_key=_resolve_gemini_key(req.gemini_api_key),
-        vocal_tone_override=req.vocal_tone,
-    )
-    result["day"] = d
-    return result
 
+# ---------------------------------------------------------------------------
+# Multi-Date Calendar Event CRUD
+# ---------------------------------------------------------------------------
+@app.get("/api/events")
+async def list_events(
+    date_str: str | None = Query(default=None, alias="date"),
+    plan_from: str | None = Query(default=None),
+):
+    raw_date = date_str or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format, expected YYYY-MM-DD")
 
-@app.post("/api/plan/recheck")
-async def recheck_plan(req: RecheckPlanRequest):
-    """Re-evaluate realism after the user rearranges, shortens, or drops tasks."""
-    d = _normalize_day(req.day)
-    schedule_result = schedule_tasks_on_calendar(
-        tasks=req.tasks,
-        mood_analysis=req.mood_analysis,
-        calendar_events=calendars[d],
-        current_time_hhmm=req.current_time,
+    settings = store.get_settings()
+    events = store.list_events(iso_date)
+    free_slots = compute_free_slots(
+        iso_date, events, settings, now=datetime.now(), plan_from_override=plan_from
     )
+    available_minutes = sum(e - s for s, e in free_slots)
+    scheduled_minutes = sum(
+        max(0, parse_time_to_minutes(e["end_time"]) - parse_time_to_minutes(e["start_time"]))
+        for e in events
+    )
+    completed_count = sum(1 for e in events if e.get("completed"))
+    today_iso = date.today().isoformat()
+    tomorrow_iso = (date.today() + timedelta(days=1)).isoformat()
+
+    wake_min = parse_time_to_minutes(settings["wake_time"])
+    sleep_min = parse_time_to_minutes(settings["sleep_time"])
+    total_awake_minutes = max(1, sleep_min - wake_min)
+
     return {
-        "day": d,
-        "mood_analysis": req.mood_analysis,
-        "extracted_tasks": req.tasks,
-        **schedule_result,
+        "date": iso_date,
+        "events": events,
+        "settings": settings,
+        "available_minutes": available_minutes,
+        "scheduled_minutes": scheduled_minutes,
+        "total_awake_minutes": total_awake_minutes,
+        "completed_count": completed_count,
+        "counts": store.get_counts([today_iso, tomorrow_iso]),
+        "free_slots": [
+            {
+                "start_time": minutes_to_time(s),
+                "end_time": minutes_to_time(e),
+                "minutes": e - s,
+            }
+            for s, e in free_slots
+        ],
     }
 
 
-@app.post("/api/plan/commit")
-async def commit_plan(req: CommitPlanRequest):
-    """Commit the approved AI-planned tasks onto the user's calendar."""
-    d = _normalize_day(req.day)
-    added = []
-    for item in req.tasks:
-        start = str(item.get("start", "")).strip()
-        end = str(item.get("end", "")).strip()
-        title = str(item.get("title", "Planned Task")).strip()
-        if not start or not end:
-            continue
-        if hhmm_to_min(end) <= hhmm_to_min(start):
-            continue
-        ev = {
-            "id": f"ai_{uuid4().hex[:6]}",
-            "title": title,
-            "start": start,
-            "end": end,
-            "source": "ai_plan",
-        }
-        calendars[d].append(ev)
-        added.append(ev)
+@app.post("/api/events", status_code=201)
+async def create_event(payload: EventCreate):
+    raw_date = payload.date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+        event = store.add_event(iso_date, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"date": iso_date, "event": event}
+
+
+@app.put("/api/events/{event_id}")
+async def update_event(event_id: str, payload: EventUpdate):
+    raw_date = payload.date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+        updated = store.update_event(
+            iso_date,
+            event_id,
+            payload.model_dump(exclude_none=True),
+            target_date_str=payload.target_date,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return {"date": iso_date, "event": updated}
+
+
+@app.delete("/api/events/{event_id}")
+async def delete_event(
+    event_id: str,
+    date_str: str | None = Query(default=None, alias="date"),
+):
+    raw_date = date_str or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format")
+    deleted = store.delete_event(iso_date, event_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return {"deleted": True, "id": event_id}
+
+
+@app.post("/api/events/reset")
+async def reset_demo_day(date_str: str | None = Query(default=None, alias="date")):
+    raw_date = date_str or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format")
+    events = store.reset_demo_day(iso_date)
+    return {"status": "reset", "date": iso_date, "events": events}
+
+
+@app.post("/api/events/clear")
+async def clear_day(date_str: str | None = Query(default=None, alias="date")):
+    raw_date = date_str or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format")
+    events = store.clear_day(iso_date)
+    return {"status": "cleared", "date": iso_date, "events": events}
+
+
+# ---------------------------------------------------------------------------
+# AI Planning, Realism Validation, Auto-Fit, and Commit Endpoints
+# ---------------------------------------------------------------------------
+@app.post("/api/plan/generate")
+async def api_generate_plan(req: PlanGenerateRequest):
+    raw_date = req.target_date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid target_date format, expected YYYY-MM-DD")
+
+    if not req.transcript.strip():
+        raise HTTPException(status_code=400, detail="Please speak or type your plan first.")
+
+    settings = store.get_settings()
+    existing = store.list_events(iso_date)
+    try:
+        return generate_plan(
+            transcript=req.transcript,
+            target_date_str=iso_date,
+            existing_events=existing,
+            settings=settings,
+            gemini_api_key=_resolve_gemini_key(req.gemini_api_key),
+            vocal_tone_override=req.vocal_tone,
+            now=datetime.now(),
+            plan_from_override=req.plan_from_override,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/plan/validate")
+async def api_validate_plan(req: PlanValidateRequest):
+    raw_date = req.target_date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid target_date format")
+
+    settings = store.get_settings()
+    existing = store.list_events(iso_date)
+    result = validate_plan(
+        proposed_items=req.tasks,
+        existing_events=existing,
+        target_date_str=iso_date,
+        settings=settings,
+        now=datetime.now(),
+        plan_from_override=req.plan_from_override,
+    )
+    if req.mood_analysis:
+        result["mood_analysis"] = req.mood_analysis
+    return result
+
+
+@app.post("/api/plan/autofit")
+async def api_autofit_plan(req: PlanValidateRequest):
+    raw_date = req.target_date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid target_date format")
+
+    settings = store.get_settings()
+    existing = store.list_events(iso_date)
+    packed = auto_fit_tasks(
+        tasks=req.tasks,
+        existing_events=existing,
+        target_date_str=iso_date,
+        settings=settings,
+        mood_analysis=req.mood_analysis,
+        now=datetime.now(),
+        plan_from_override=req.plan_from_override,
+    )
+    result = validate_plan(
+        proposed_items=packed,
+        existing_events=existing,
+        target_date_str=iso_date,
+        settings=settings,
+        now=datetime.now(),
+        plan_from_override=req.plan_from_override,
+    )
+    if req.mood_analysis:
+        result["mood_analysis"] = req.mood_analysis
+    return result
+
+
+@app.post("/api/plan/commit", status_code=201)
+async def api_commit_plan(req: PlanCommitRequest):
+    raw_date = req.target_date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid target_date format")
+
+    settings = store.get_settings()
+    existing = store.list_events(iso_date)
+    added_main: list[dict[str, Any]] = []
+
+    if req.tasks:
+        check = validate_plan(
+            proposed_items=req.tasks,
+            existing_events=existing,
+            target_date_str=iso_date,
+            settings=settings,
+            now=datetime.now(),
+            plan_from_override=req.plan_from_override,
+        )
+        if not check["is_realistic"] and not req.force:
+            raise HTTPException(
+                status_code=400,
+                detail="Plan still has conflicts or exceeds your wake-to-sleep window. Rearrange or click Auto-Fit first.",
+            )
+        added_main = store.add_events_bulk(iso_date, check["tasks"])
+
+    added_tomorrow: list[dict[str, Any]] = []
+    tomorrow_iso = (date.fromisoformat(iso_date) + timedelta(days=1)).isoformat()
+    if req.deferred_tomorrow:
+        existing_tomorrow = store.list_events(tomorrow_iso)
+        packed_tomorrow = auto_fit_tasks(
+            tasks=[{**item, "fixed": False} for item in req.deferred_tomorrow],
+            existing_events=existing_tomorrow,
+            target_date_str=tomorrow_iso,
+            settings=settings,
+            now=datetime.now(),
+        )
+        added_tomorrow = store.add_events_bulk(tomorrow_iso, packed_tomorrow)
 
     return {
-        "status": "committed",
-        "day": d,
-        "added_count": len(added),
-        "added": added,
-        "events": _sorted_day_events(d),
-        "counts": {k: len(v) for k, v in calendars.items()},
+        "committed_date": iso_date,
+        "added_count": len(added_main),
+        "added_events": added_main,
+        "deferred_date": tomorrow_iso,
+        "deferred_count": len(added_tomorrow),
+        "deferred_events": added_tomorrow,
     }
 
 
 # ---------------------------------------------------------------------------
-# High-Accuracy Audio Transcription Endpoint (Live Mic or Pre-recorded File)
+# Unified Voice Recognition + Vocal Tone + Optional Auto-Plan Endpoint
 # ---------------------------------------------------------------------------
 @app.post("/api/transcribe")
 async def transcribe_endpoint(
     audio: UploadFile = File(...),
     gemini_api_key: str | None = Form(default=None),
     model_size: str = Form(default="base"),
-    auto_plan: bool = Form(default=False),
-    day: str = Form(default="today"),
-    current_time: str = Form(default="09:00"),
+    auto_plan: bool = Form(default=True),
+    target_date: str | None = Form(default=None),
+    plan_from_override: str | None = Form(default=None),
 ):
-    """
-    Transcribes recorded or uploaded audio using BYOK Gemini Audio (if key given or in .env)
-    or local faster-whisper. Optionally generates the calendar plan in one call.
-    """
-    d = _normalize_day(day)
     resolved_key = _resolve_gemini_key(gemini_api_key)
+    raw_date = target_date or date.today().isoformat()
+    try:
+        iso_date = validate_iso_date(raw_date)
+    except ValueError:
+        iso_date = date.today().isoformat()
+
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Audio file is empty.")
@@ -348,78 +441,37 @@ async def transcribe_endpoint(
     except ImportError:
         raise HTTPException(
             status_code=500,
-            detail="faster-whisper is not installed yet. Run: python -m pip install -r requirements.txt",
+            detail="No Gemini API key configured and faster-whisper is not installed.",
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}")
 
     if auto_plan and result.get("transcript"):
-        plan = generate_action_plan(
+        settings = store.get_settings()
+        existing = store.list_events(iso_date)
+        result["plan"] = generate_plan(
             transcript=result["transcript"],
-            calendar_events=calendars[d],
-            current_time_hhmm=current_time,
+            target_date_str=iso_date,
+            existing_events=existing,
+            settings=settings,
             gemini_api_key=resolved_key,
             vocal_tone_override=result.get("vocal_tone"),
+            now=datetime.now(),
+            plan_from_override=plan_from_override,
         )
-        plan["day"] = d
-        result["plan"] = plan
 
     return result
 
 
-# ---------------------------------------------------------------------------
-# Save Transcript & Upload Audio Endpoints
-# ---------------------------------------------------------------------------
 @app.post("/api/save-transcript")
 async def save_transcript(payload: TranscriptPayload):
-    """Save transcribed text directly to a .txt file."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_name = payload.filename or f"transcript_{timestamp}.txt"
     if not safe_name.endswith(".txt"):
         safe_name += ".txt"
-
     file_path = OUTPUT_DIR / safe_name
     file_path.write_text(payload.text.strip(), encoding="utf-8")
-
-    return {
-        "status": "success",
-        "filename": safe_name,
-        "path": str(file_path),
-        "text": payload.text.strip(),
-    }
-
-
-@app.post("/api/upload-audio")
-async def upload_audio(
-    audio: UploadFile = File(...),
-    transcript: str = Form(default=""),
-):
-    """Receive a pre-recorded or recorded audio file and optional transcript text."""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    ext = Path(audio.filename or "audio.webm").suffix or ".webm"
-    audio_filename = f"voice_{timestamp}{ext}"
-    audio_path = OUTPUT_DIR / audio_filename
-
-    content = await audio.read()
-    audio_path.write_bytes(content)
-
-    txt_filename = None
-    if transcript.strip():
-        txt_filename = f"voice_{timestamp}.txt"
-        txt_path = OUTPUT_DIR / txt_filename
-        txt_path.write_text(transcript.strip(), encoding="utf-8")
-
-    return {
-        "status": "success",
-        "audio_file": audio_filename,
-        "transcript_file": txt_filename,
-        "transcript": transcript.strip(),
-    }
+    return {"status": "success", "filename": safe_name, "text": payload.text.strip()}
 
 
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)

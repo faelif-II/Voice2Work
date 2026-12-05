@@ -1,155 +1,566 @@
 """
-Hybrid Voice-to-Plan engine (Refined v2):
-1. Safety & venting safeguards (blocks self-harm/distress slang like kms/kys,
-   never schedules them, returns supportive safety_notice).
-2. Speech cleanup (removes rambling fillers like "um", "uh", "like", "basically",
-   ignores negated tasks like "I don't need to go to the gym").
-3. Time-aware extraction:
-   - Explicit pinned times ("at 7pm" -> preferred_start="19:00")
-   - Deadlines ("before 5pm" -> deadline="17:00")
-   - Time-of-day windows ("in the morning", "after lunch", "in the evening", "tonight")
-   - Future/deferred tasks ("tomorrow ...", "next week ...") -> separated into deferred_tasks
-4. Optional BYOK Gemini API for extraction, with hard safety post-filtering.
-5. Energy-aware calendar scheduler with slot splitting, pinned-time placement,
-   time-of-day window matching, recovery buffers, and clean overflow reporting.
+Unified 3-Stage AI Day-Planning Engine (Gemini API + Upgraded Offline Smart Engine):
+
+When Gemini API Key is present (gemini-3.5-flash / gemini-3.5-flash-lite):
+  Stage 1 (transcriber.py): Gemini Audio Speech-to-Text + vocal tone/mood analysis.
+  Stage 2A (planner.py): Gemini Intent Understanding & Task Identification — cleans
+      conversational speech, filters out venting/filler/feelings, detects skip/lighten
+      intents, and extracts ONLY genuine actionable tasks with clean titles.
+  Stage 2B (planner.py): Gemini Logical Scheduler & Realism Checker — slots tasks
+      around existing events inside Wake..Sleep hours, evaluates both time math and
+      human/energy realism, and prompts the user to confirm or rearrange.
+  Stage 3 (planner.py): Deterministic Math Validator (`validate_plan`) — guarantees
+      zero overlaps, zero sleep-time overflows, and exact free-time metrics.
+
+When Offline (no API key or Wi-Fi drops):
+  Mirrors the same pipeline locally: filler cleanup -> commentary/venting/negation
+  filtering -> genuine action-only extraction & title normalization -> deduplication
+  -> energy-aware auto-fit + deterministic realism validation.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
-import urllib.request
+import uuid
+from datetime import date, datetime
 from typing import Any
 
+from pydantic import BaseModel, Field
 
-DAY_START_MIN = 8 * 60   # 08:00
-DAY_END_MIN = 22 * 60    # 22:00
-
-
-def hhmm_to_min(hhmm: str) -> int:
-    if not isinstance(hhmm, str) or ":" not in hhmm:
-        raise ValueError(f"Invalid time format: {hhmm!r} (expected HH:MM)")
-    parts = hhmm.strip().split(":")
-    if len(parts) != 2:
-        raise ValueError(f"Invalid time format: {hhmm!r} (expected HH:MM)")
-    h, m = int(parts[0]), int(parts[1])
-    if not (0 <= h <= 23 and 0 <= m <= 59):
-        raise ValueError(f"Time out of range: {hhmm!r}")
-    return h * 60 + m
-
-
-def min_to_hhmm(minutes: int) -> str:
-    h = minutes // 60
-    m = minutes % 60
-    return f"{h:02d}:{m:02d}"
-
-
-def _parse_clock_to_hhmm(hour_str: str, min_str: str | None, ampm: str | None) -> str:
-    hour = int(hour_str)
-    minute = int(min_str or 0)
-    ap = (ampm or "").lower()
-    if ap == "pm" and hour < 12:
-        hour += 12
-    elif ap == "am" and hour == 12:
-        hour = 0
-    elif not ap and hour < 8:
-        hour += 12
-    hour = min(23, max(0, hour))
-    minute = min(59, max(0, minute))
-    return f"{hour:02d}:{minute:02d}"
+from storage import (
+    VALID_CATEGORIES,
+    VALID_PRIORITIES,
+    minutes_to_time,
+    parse_time_to_minutes,
+)
+from transcriber import get_gemini_model_candidates
 
 
 # ---------------------------------------------------------------------------
-# 0. Safety, Negation & Non-Actionable Venting Safeguards
+# Pydantic Schemas for Two-Step Gemini Reasoning (Stage 2A + Stage 2B)
 # ---------------------------------------------------------------------------
-SELF_HARM_PATTERNS = [
-    re.compile(r"\bkms\b", re.I),
-    re.compile(r"\bkys\b", re.I),
-    re.compile(r"\bkill\s+(?:myself|my\s+self|yourself)\b", re.I),
-    re.compile(r"\bend\s+(?:my|it\s+all|my\s+life)\b", re.I),
-    re.compile(r"\b(?:want|wanna|going|gonna)\s+to\s+die\b", re.I),
-    re.compile(r"\b(?:wanna|gonna)\s+die\b", re.I),
-    re.compile(r"\bsuicid(?:e|al)\b", re.I),
-    re.compile(r"\bself[\s-]?harm\b", re.I),
-    re.compile(r"\bhurt\s+myself\b", re.I),
-    re.compile(r"\bjump\s+off\b", re.I),
-]
-
-NON_ACTIONABLE_VENT_PATTERNS = [
-    re.compile(r"\b(?:gonna|going\s+to|wanna|want\s+to)\s+cry\b", re.I),
-    re.compile(r"\bhate\s+my\s+life\b", re.I),
-    re.compile(r"\bgive\s+up\s+on\s+life\b", re.I),
-    re.compile(r"\bscream\s+into\b", re.I),
-    re.compile(r"\bso\s+done\s+with\s+(?:everything|life)\b", re.I),
-]
-
-NEGATION_PATTERNS = [
-    re.compile(
-        r"\b(?:don'?t|do\s+not|didn'?t|won'?t|no\s+longer|not\s+going\s+to|not\s+gonna)\s+"
-        r"(?:need\s+to|have\s+to|want\s+to|wanna|gotta|go|do|bother)\b",
-        re.I,
-    ),
-    re.compile(r"\b(?:skip|cancel|forget\s+about|never\s*mind)\b", re.I),
-]
+class MoodAnalysisSchema(BaseModel):
+    mood: str = Field(description="One of: tired, stressed, energetic, neutral")
+    energy_level: str = Field(description="One of: low, medium, high")
+    cues: list[str] = Field(default_factory=list, description="Short emotional or vocal cues")
+    strategy: str = Field(description="1-sentence scheduling strategy tailored to their energy")
 
 
-def detect_safety_concerns(text: str) -> dict[str, Any] | None:
-    matched = []
-    for pat in SELF_HARM_PATTERNS:
-        m = pat.search(text)
-        if m:
-            matched.append(m.group(0).lower())
-    if not matched:
-        return None
+class IdentifiedTaskSchema(BaseModel):
+    title: str = Field(description="Short, clean, calendar-ready title (2-6 words, e.g. 'Full-on Gym Session', 'Math Homework')")
+    duration_minutes: int = Field(description="Realistic estimated duration in minutes (15..480)")
+    category: str = Field(description="One of: work, study, health, personal, errand, meeting, break")
+    priority: str = Field(default="medium", description="One of: high, medium, low")
+    fixed: bool = Field(default=False, description="True ONLY if the user explicitly gave a clock time like 'at 3pm'")
+    requested_start: str | None = Field(default=None, description="Explicit HH:MM start time if mentioned, else null")
+    requested_end: str | None = Field(default=None, description="Explicit HH:MM end time if mentioned, else null")
+    deadline: str | None = Field(default=None, description="Explicit HH:MM deadline if mentioned (e.g. 'before 5pm' -> '17:00'), else null")
+    notes: str = Field(default="", description="Brief helpful context or reasoning")
+
+
+class Stage2AIntentSchema(BaseModel):
+    cleaned_intent: str = Field(
+        description="Crisp 1-sentence summary of what the user actually wants to do (ignoring filler/stutters)"
+    )
+    mood_analysis: MoodAnalysisSchema
+    wants_lighter_day: bool = Field(
+        default=False,
+        description="True if the user expressed wanting to skip, drop, or lighten existing activities today",
+    )
+    suggested_events_to_drop: list[str] = Field(
+        default_factory=list,
+        description="Titles of existing calendar events the user might want to skip/move if they asked for a lighter day",
+    )
+    tasks: list[IdentifiedTaskSchema] = Field(
+        description="ONLY genuine actionable tasks/activities to schedule. Return empty list [] if the user only vented or gave no actionable activities."
+    )
+
+
+class ScheduledTaskSchema(BaseModel):
+    title: str = Field(description="Clean task title")
+    start_time: str = Field(description="24-hour HH:MM start time")
+    end_time: str = Field(description="24-hour HH:MM end time")
+    duration_minutes: int = Field(description="Duration in minutes")
+    category: str = Field(description="One of: work, study, health, personal, errand, meeting, break")
+    priority: str = Field(default="medium", description="One of: high, medium, low")
+    fixed: bool = Field(default=False)
+    deadline: str | None = Field(default=None)
+    notes: str = Field(default="")
+
+
+class Stage2BScheduleSchema(BaseModel):
+    scheduled_tasks: list[ScheduledTaskSchema] = Field(
+        description="ALL identified tasks placed on the schedule (if overbooked, still include overflow tasks placed past sleep time or at conflicting times so the user sees what overflows)"
+    )
+    qualitative_realistic: bool = Field(
+        description="True if the plan is realistic both in time AND human energy/pacing; False if overbooked, conflicting, empty, or unhealthy for their mood"
+    )
+    ai_summary: str = Field(
+        description="Warm, direct 1-2 sentence realism check addressing the user. If realistic, explicitly ask if they are okay with adding it. If not, explain why and ask them to rearrange."
+    )
+    suggestions: list[str] = Field(
+        default_factory=list,
+        description="Up to 3 concrete, actionable suggestions for rearranging or improving the day",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Formatting & Time Window Helpers
+# ---------------------------------------------------------------------------
+def format_duration(minutes: int) -> str:
+    minutes = max(0, int(minutes))
+    hours, mins = divmod(minutes, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def _round_up_5min(dt: datetime) -> int:
+    total = dt.hour * 60 + dt.minute
+    rem = total % 5
+    return total if rem == 0 else min(23 * 60 + 55, total + (5 - rem))
+
+
+def get_effective_window(
+    target_date_str: str,
+    settings: dict[str, Any],
+    now: datetime | None = None,
+    plan_from_override: str | None = None,
+) -> tuple[int, int]:
+    """Return (effective_start_min, sleep_min) respecting wake/sleep hours & current time."""
+    now = now or datetime.now()
+    target = date.fromisoformat(target_date_str)
+    wake_min = parse_time_to_minutes(settings.get("wake_time", settings.get("day_start", "08:00")))
+    sleep_min = parse_time_to_minutes(settings.get("sleep_time", settings.get("day_end", "22:00")))
+
+    if plan_from_override and plan_from_override.strip():
+        try:
+            override_min = parse_time_to_minutes(plan_from_override)
+            effective_start = max(wake_min, override_min)
+            return (min(effective_start, sleep_min), sleep_min)
+        except ValueError:
+            pass
+
+    if target < now.date():
+        return (sleep_min, sleep_min)
+    if target == now.date():
+        effective_start = max(wake_min, _round_up_5min(now))
+        if effective_start >= sleep_min:
+            return (sleep_min, sleep_min)
+        return (effective_start, sleep_min)
+    return (wake_min, sleep_min)
+
+
+def compute_free_slots(
+    target_date_str: str,
+    existing_events: list[dict[str, Any]],
+    settings: dict[str, Any],
+    now: datetime | None = None,
+    plan_from_override: str | None = None,
+) -> list[tuple[int, int]]:
+    """Compute sorted non-overlapping free (start_min, end_min) intervals in the active window."""
+    window_start, window_end = get_effective_window(
+        target_date_str, settings, now=now, plan_from_override=plan_from_override
+    )
+    if window_start >= window_end:
+        return []
+
+    busy: list[tuple[int, int]] = []
+    for ev in existing_events:
+        try:
+            s = parse_time_to_minutes(ev["start_time"])
+            e = parse_time_to_minutes(ev["end_time"])
+        except (KeyError, ValueError):
+            continue
+        if e <= window_start or s >= window_end:
+            continue
+        busy.append((max(s, window_start), min(e, window_end)))
+
+    busy.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in busy:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    free: list[tuple[int, int]] = []
+    cursor = window_start
+    for s, e in merged:
+        if s > cursor:
+            free.append((cursor, s))
+        cursor = max(cursor, e)
+    if cursor < window_end:
+        free.append((cursor, window_end))
+    return free
+
+
+# ---------------------------------------------------------------------------
+# Normalization & Deterministic Realism Validator (Stage 3)
+# ---------------------------------------------------------------------------
+def _normalize_proposed_item(item: dict[str, Any]) -> dict[str, Any]:
+    title = str(item.get("title", "Untitled Task")).strip() or "Untitled Task"
+
+    category = str(item.get("category", "personal")).strip().lower()
+    if category not in VALID_CATEGORIES:
+        category = _guess_category(title)
+
+    priority = str(item.get("priority", "medium")).strip().lower()
+    if priority not in VALID_PRIORITIES:
+        priority = "medium"
+
+    start_str = str(item.get("start_time", "09:00")).strip()
+    end_str = str(item.get("end_time", "10:00")).strip()
+
+    try:
+        start_min = parse_time_to_minutes(start_str)
+    except ValueError:
+        start_min = 9 * 60
+
+    try:
+        end_min = parse_time_to_minutes(end_str)
+    except ValueError:
+        dur = max(15, int(item.get("duration_minutes", 45) or 45))
+        end_min = min(23 * 60 + 59, start_min + dur)
+
+    if end_min <= start_min:
+        dur = max(15, int(item.get("duration_minutes", 30) or 30))
+        end_min = min(23 * 60 + 59, start_min + dur)
+
+    deadline = item.get("deadline")
+    if deadline in ("", "null", "None", None):
+        deadline = None
+    else:
+        try:
+            deadline = minutes_to_time(parse_time_to_minutes(str(deadline)))
+        except ValueError:
+            deadline = None
+
     return {
-        "triggered": True,
-        "category": "self_harm_distress",
-        "matched_terms": sorted(set(matched)),
-        "message": (
-            "It sounds like you're going through a really tough time. "
-            "We didn't schedule this as a task — please consider taking a break "
-            "and reaching out to someone you trust or a support line."
-        ),
-        "resources": [
-            {"region": "Singapore (SOS 24/7)", "contact": "1767 (Call) or 9151 1767 (WhatsApp)"},
-            {"region": "US & Canada", "contact": "Call or text 988"},
-            {"region": "UK", "contact": "Call 111 or 116 123 (Samaritans)"},
-            {"region": "International", "contact": "https://findahelpline.com/"},
-        ],
+        "temp_id": str(item.get("temp_id") or uuid.uuid4().hex[:8]),
+        "title": title,
+        "start_time": minutes_to_time(start_min),
+        "end_time": minutes_to_time(end_min),
+        "duration_minutes": max(15, end_min - start_min),
+        "category": category,
+        "priority": priority,
+        "fixed": bool(item.get("fixed", False)),
+        "deadline": deadline,
+        "notes": str(item.get("notes", "")).strip(),
+        "source": "ai",
     }
 
 
-def is_blocked_or_non_actionable(phrase: str) -> bool:
-    for pat in SELF_HARM_PATTERNS:
-        if pat.search(phrase):
-            return True
-    for pat in NON_ACTIONABLE_VENT_PATTERNS:
-        if pat.search(phrase):
-            return True
-    return False
+def validate_plan(
+    proposed_items: list[dict[str, Any]],
+    existing_events: list[dict[str, Any]],
+    target_date_str: str,
+    settings: dict[str, Any],
+    now: datetime | None = None,
+    plan_from_override: str | None = None,
+) -> dict[str, Any]:
+    """Deterministically verify whether a proposed plan realistically fits the day."""
+    now = now or datetime.now()
+    window_start, window_end = get_effective_window(
+        target_date_str, settings, now=now, plan_from_override=plan_from_override
+    )
+    free_slots = compute_free_slots(
+        target_date_str,
+        existing_events,
+        settings,
+        now=now,
+        plan_from_override=plan_from_override,
+    )
+    available_minutes = sum(e - s for s, e in free_slots)
 
+    normalized = [_normalize_proposed_item(item) for item in proposed_items]
+    normalized.sort(key=lambda x: (x["start_time"], x["end_time"]))
 
-def is_negated_clause(phrase: str) -> bool:
-    return any(pat.search(phrase) for pat in NEGATION_PATTERNS)
+    conflicts: list[str] = []
+    item_issues: dict[str, list[str]] = {item["temp_id"]: [] for item in normalized}
+
+    if not normalized:
+        conflicts.append(
+            "No actionable tasks were detected in what you said. Try mentioning specific activities like 'gym for 1 hour' or 'finish math homework'."
+        )
+
+    existing_intervals = []
+    for ev in existing_events:
+        try:
+            existing_intervals.append(
+                (
+                    parse_time_to_minutes(ev["start_time"]),
+                    parse_time_to_minutes(ev["end_time"]),
+                    ev.get("title", "Existing event"),
+                    ev["start_time"],
+                    ev["end_time"],
+                )
+            )
+        except (KeyError, ValueError):
+            continue
+
+    required_minutes = 0
+    proposed_intervals: list[tuple[int, int, dict[str, Any]]] = []
+
+    for item in normalized:
+        s = parse_time_to_minutes(item["start_time"])
+        e = parse_time_to_minutes(item["end_time"])
+        dur = e - s
+        required_minutes += dur
+        tid = item["temp_id"]
+
+        if window_start >= window_end:
+            msg = (
+                f"No remaining active time left before your sleep time "
+                f"({minutes_to_time(window_end)}) on {target_date_str}."
+            )
+            item_issues[tid].append(msg)
+            if msg not in conflicts:
+                conflicts.append(msg)
+        else:
+            if s < window_start:
+                msg = (
+                    f"'{item['title']}' starts at {item['start_time']}, before your available "
+                    f"start window ({minutes_to_time(window_start)})."
+                )
+                item_issues[tid].append(msg)
+                conflicts.append(msg)
+            if e > window_end:
+                msg = (
+                    f"'{item['title']}' ends at {item['end_time']}, past your sleep time "
+                    f"({minutes_to_time(window_end)})."
+                )
+                item_issues[tid].append(msg)
+                conflicts.append(msg)
+
+        if item.get("deadline"):
+            dl_min = parse_time_to_minutes(item["deadline"])
+            if e > dl_min:
+                msg = (
+                    f"'{item['title']}' finishes at {item['end_time']}, past its {item['deadline']} deadline."
+                )
+                item_issues[tid].append(msg)
+                conflicts.append(msg)
+
+        for ex_s, ex_e, ex_title, ex_s_str, ex_e_str in existing_intervals:
+            if s < ex_e and e > ex_s:
+                msg = (
+                    f"'{item['title']}' ({item['start_time']}–{item['end_time']}) overlaps with "
+                    f"'{ex_title}' ({ex_s_str}–{ex_e_str})."
+                )
+                item_issues[tid].append(msg)
+                conflicts.append(msg)
+
+        proposed_intervals.append((s, e, item))
+
+    # Pairwise overlap check among proposed tasks
+    for i in range(len(proposed_intervals)):
+        s1, e1, item1 = proposed_intervals[i]
+        for j in range(i + 1, len(proposed_intervals)):
+            s2, e2, item2 = proposed_intervals[j]
+            if s1 < e2 and e1 > s2:
+                msg = (
+                    f"'{item1['title']}' ({item1['start_time']}–{item1['end_time']}) overlaps with "
+                    f"'{item2['title']}' ({item2['start_time']}–{item2['end_time']})."
+                )
+                item_issues[item1["temp_id"]].append(msg)
+                item_issues[item2["temp_id"]].append(msg)
+                conflicts.append(msg)
+
+    overflow_minutes = max(0, required_minutes - available_minutes)
+    if overflow_minutes > 0:
+        conflicts.insert(
+            0,
+            f"Your plan needs {format_duration(required_minutes)}, but only "
+            f"{format_duration(available_minutes)} is free before sleep — "
+            f"{format_duration(overflow_minutes)} over capacity.",
+        )
+
+    for item in normalized:
+        item["issues"] = item_issues.get(item["temp_id"], [])
+        item["has_conflict"] = len(item["issues"]) > 0
+
+    is_realistic = len(normalized) > 0 and len(conflicts) == 0 and overflow_minutes == 0
+    utilization_pct = (
+        min(100, round((required_minutes / available_minutes) * 100))
+        if available_minutes > 0
+        else (100 if required_minutes > 0 else 0)
+    )
+
+    return {
+        "is_realistic": is_realistic,
+        "target_date": target_date_str,
+        "window_start": minutes_to_time(window_start),
+        "window_end": minutes_to_time(window_end),
+        "available_minutes": available_minutes,
+        "required_minutes": required_minutes,
+        "remaining_after_plan_minutes": max(0, available_minutes - required_minutes),
+        "overflow_minutes": overflow_minutes,
+        "utilization_pct": utilization_pct,
+        "conflicts": conflicts,
+        "free_slots": [
+            {
+                "start_time": minutes_to_time(s),
+                "end_time": minutes_to_time(e),
+                "minutes": e - s,
+            }
+            for s, e in free_slots
+        ],
+        "tasks": normalized,
+    }
 
 
 # ---------------------------------------------------------------------------
-# 1. Local Rule-Based Mood / Intonation Analyzer
+# Energy & Fixed-Time Aware Auto-Fit Packer
+# ---------------------------------------------------------------------------
+def auto_fit_tasks(
+    tasks: list[dict[str, Any]],
+    existing_events: list[dict[str, Any]],
+    target_date_str: str,
+    settings: dict[str, Any],
+    mood_analysis: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    plan_from_override: str | None = None,
+) -> list[dict[str, Any]]:
+    """Pack tasks cleanly into free slots, respecting fixed times, deadlines, wake/sleep, and energy."""
+    now = now or datetime.now()
+    window_start, window_end = get_effective_window(
+        target_date_str, settings, now=now, plan_from_override=plan_from_override
+    )
+    base_buffer = int(settings.get("buffer_minutes", 10))
+    energy = (mood_analysis or {}).get("energy_level", "medium")
+    buffer_min = max(base_buffer, 15) if energy == "low" else (0 if energy == "high" and base_buffer == 0 else base_buffer)
+
+    free_slots = compute_free_slots(
+        target_date_str,
+        existing_events,
+        settings,
+        now=now,
+        plan_from_override=plan_from_override,
+    )
+
+    fixed_tasks = [t for t in tasks if t.get("fixed")]
+    flex_tasks = [t for t in tasks if not t.get("fixed")]
+
+    prio_rank = {"high": 0, "medium": 1, "low": 2}
+
+    def _flex_sort_key(t: dict[str, Any]):
+        dl = parse_time_to_minutes(t["deadline"]) if t.get("deadline") else 9999
+        pr = prio_rank.get(str(t.get("priority", "medium")).lower(), 1)
+        dur = int(t.get("duration_minutes") or 45)
+        dur_order = -dur if energy == "high" else dur
+        return (0 if t.get("deadline") else 1, dl, pr, dur_order)
+
+    flex_tasks.sort(key=_flex_sort_key)
+
+    placed: list[dict[str, Any]] = []
+    slots = list(free_slots)
+
+    def reserve_interval(req_start: int, req_end: int) -> bool:
+        for idx, (s, e) in enumerate(slots):
+            if req_start >= s and req_end <= e:
+                new_slots = []
+                if req_start > s:
+                    new_slots.append((s, req_start))
+                if req_end < e:
+                    new_slots.append((req_end, e))
+                slots[idx : idx + 1] = new_slots
+                return True
+        return False
+
+    for item in fixed_tasks:
+        norm = _normalize_proposed_item(item)
+        s = parse_time_to_minutes(norm["start_time"])
+        e = parse_time_to_minutes(norm["end_time"])
+        reserve_interval(s, e)
+        placed.append(norm)
+
+    overflow_cursor = window_end
+    for item in flex_tasks:
+        norm = _normalize_proposed_item(item)
+        dur = max(15, int(item.get("duration_minutes") or norm["duration_minutes"]))
+        deadline_min = parse_time_to_minutes(norm["deadline"]) if norm.get("deadline") else None
+        fit_found = False
+
+        for idx, (s, e) in enumerate(slots):
+            effective_end = min(e, deadline_min) if deadline_min else e
+            if effective_end - s >= dur:
+                start_m = s
+                end_m = s + dur
+                norm["start_time"] = minutes_to_time(start_m)
+                norm["end_time"] = minutes_to_time(end_m)
+                norm["duration_minutes"] = dur
+
+                next_s = min(e, end_m + buffer_min)
+                if next_s < e:
+                    slots[idx] = (next_s, e)
+                else:
+                    slots.pop(idx)
+                fit_found = True
+                break
+
+        if not fit_found:
+            start_m = min(23 * 60 + 40, overflow_cursor)
+            end_m = min(23 * 60 + 59, start_m + dur)
+            norm["start_time"] = minutes_to_time(start_m)
+            norm["end_time"] = minutes_to_time(end_m)
+            norm["duration_minutes"] = dur
+            overflow_cursor = end_m + 5
+
+        placed.append(norm)
+
+    placed.sort(key=lambda x: (x["start_time"], x["end_time"]))
+    return placed
+
+
+# ---------------------------------------------------------------------------
+# Upgraded Offline Semantic NLP & Intent Engine (Never creates garbage tasks!)
 # ---------------------------------------------------------------------------
 TIRED_KEYWORDS = [
     "tiring", "tired", "exhausted", "drain", "drained", "fried", "sleepy",
     "burnout", "burned out", "burnt out", "worn out", "no energy", "low energy",
-    "dead", "fatigue", "ugh", "damn", "damm", "sigh", "rough day", "long day",
+    "fatigue", "ugh", "sigh", "rough day", "long day", "horrible day", "bad day",
 ]
 STRESSED_KEYWORDS = [
     "stressed", "overwhelmed", "panic", "panicking", "rush", "rushing",
-    "forgot", "oh shoot", "oh no", "cram", "cramming", "urgent", "asap",
-    "deadline", "freaking out", "anxious",
+    "forgot", "oh shoot", "oh no", "cram", "urgent", "asap", "deadline", "anxious",
 ]
 ENERGETIC_KEYWORDS = [
     "pumped", "excited", "motivated", "fresh", "energetic", "great", "ready",
     "focused", "productive", "hyped", "feeling good", "good mood",
 ]
+
+# Patterns indicating the user wants to skip/cancel/lighten existing activities
+LIGHTEN_DAY_PATTERNS = [
+    r"\b(?:not\s+do|don'?t\s+(?:want\s+to\s+|wanna\s+)?do|skip|cancel|drop|clear|lighten)\b.*?\b(?:activit|task|plan|event|stuff|thing|class|meeting|schedule)",
+    r"\bsome\s+activities\b.*?\bdon'?t\s+do\b",
+    r"\btake\s+(?:it|today)\s+easy\b",
+]
+
+# Pure past-tense venting / commentary / emotional state — NEVER a task!
+NON_TASK_COMMENTARY_PATTERNS = [
+    r"^\s*(?:yesterday|last\s+night|earlier|this\s+morning)\s+was\b",
+    r"^\s*i\s+(?:am|'m|was)\s+(?:feeling\s+)?(?:so\s+|quite\s+|really\s+|super\s+|very\s+)?(?:tired|exhausted|drained|stressed|overwhelmed|pumped|happy|sad|bored|burnt\s+out)\b",
+    r"^\s*(?:damn|ugh|man|bro|honestly|basically|wait|um+|uh+)\s*$",
+    r"^\s*i\s+(?:don'?t|do\s+not)\s+(?:want|wanna|feel\s+like)\b",
+]
+
+# Genuine actionable verbs & nouns required for a clause to become a real task
+ACTIONABLE_PATTERNS = re.compile(
+    r"\b("
+    r"gym|gymming|gyming|workout|work\s*out|exercise|run|running|jog|yoga|swim|walk|lift|train|cardio|"
+    r"study|studying|revise|revision|homework|assignment|essay|exam|quiz|read|reading|lecture|notes|math|physics|calculus|biology|chemistry|"
+    r"code|coding|program|build|design|develop|debug|bug|backend|frontend|hackathon|slides|presentation|pitch|report|project|write|writing|edit|editing|shoot|film|video|"
+    r"email|reply|text|call|meet|meeting|sync|standup|interview|zoom|chat|"
+    r"buy|shop|shopping|groceries|grocery|clean|cleaning|laundry|cook|cooking|meal\s*prep|errand|bank|dentist|doctor|"
+    r"lunch|dinner|breakfast|coffee|nap|rest|relax|relaxing|chill|chilling|fun\s+day|have\s+fun|hang\s*out|play|game|gaming|movie|watch|meditate|sleep"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def analyze_mood_local(text: str) -> dict[str, Any]:
@@ -162,710 +573,651 @@ def analyze_mood_local(text: str) -> dict[str, Any]:
         return {
             "mood": "tired",
             "energy_level": "low",
-            "cues": tired_hits,
-            "strategy": "Low energy detected — adding 15-min rest buffers between tasks and avoiding marathon blocks.",
+            "cues": tired_hits[:4],
+            "strategy": "Low energy detected — pacing with 15-min recovery buffers and lighter blocks.",
+            "source": "text_analysis",
         }
     if stressed_hits:
         return {
             "mood": "stressed",
             "energy_level": "medium",
-            "cues": stressed_hits,
-            "strategy": "Urgency/stress detected — prioritizing deadline tasks first and breaking work into clear chunks.",
+            "cues": stressed_hits[:4],
+            "strategy": "Urgency detected — slotting deadline tasks first in clean focused chunks.",
+            "source": "text_analysis",
         }
     if energetic_hits:
         return {
             "mood": "energetic",
             "energy_level": "high",
-            "cues": energetic_hits,
-            "strategy": "High energy detected — scheduling the heaviest focus task in your earliest open block.",
+            "cues": energetic_hits[:4],
+            "strategy": "High energy detected — tackling heaviest focus blocks in your earliest open slots.",
+            "source": "text_analysis",
         }
     return {
         "mood": "neutral",
         "energy_level": "medium",
         "cues": [],
-        "strategy": "Balanced pace — fitting tasks cleanly into available calendar gaps.",
+        "strategy": "Balanced pace — fitting tasks cleanly between your wake-up and sleep hours.",
+        "source": "text_analysis",
     }
 
 
-# ---------------------------------------------------------------------------
-# 2. Local Rule-Based Task Extractor (Refined v2)
-# ---------------------------------------------------------------------------
-DURATION_HINTS = {
-    "email": 15,
-    "reply": 15,
-    "text": 15,
-    "call": 20,
-    "message": 15,
-    "groceries": 45,
-    "shop": 45,
-    "buy": 30,
-    "clean": 45,
-    "laundry": 30,
-    "gym": 60,
-    "workout": 60,
-    "run": 45,
-    "exercise": 45,
-    "homework": 60,
-    "assignment": 60,
-    "study": 60,
-    "revise": 60,
-    "slides": 60,
-    "presentation": 60,
-    "report": 60,
-    "essay": 90,
-    "code": 60,
-    "coding": 60,
-    "bug": 45,
-    "video": 60,
-    "edit": 60,
-    "read": 45,
-}
-
-# Spoken filler words that frequently clutter voice transcripts
-SPOKEN_FILLERS_RE = re.compile(
-    r"\b(?:um+|uh+|erm+|hmm+|like|basically|literally|actually|honestly|you know|sort of|kind of)\b",
-    re.I,
-)
-
-LEAD_IN_PATTERNS = [
-    r"^(?:today|tomorrow|next\s+week)\s+",
-    r"^remind\s+me\s+to\s+",
-    r"^i\s+(?:just\s+|still\s+|really\s+)?(?:need\s+to|have\s+to|gotta|got\s+to|must|should|want\s+to|wanna)\s+",
-    r"^(?:just\s+|still\s+|really\s+|also\s+)?(?:need\s+to|have\s+to|gotta|must|should|want\s+to|wanna)\s+",
-    r"^(?:oh\s+shoot|oh\s+no|damn|damm|ugh|so|and|but|also|maybe|probably|hopefully|still|just)\s+",
-    r"^i\s+totally\s+forgot\s+(?:that\s+)?i\s+(?:have\s+to|need\s+to)\s+",
-]
+def _guess_category(text: str) -> str:
+    lower = text.lower()
+    if any(k in lower for k in ("gym", "run", "workout", "yoga", "walk", "exercise", "doctor", "dentist", "swim", "cardio", "lift")):
+        return "health"
+    if any(k in lower for k in ("study", "exam", "homework", "read", "lecture", "math", "physics", "biology", "revise", "essay", "calculus")):
+        return "study"
+    if any(k in lower for k in ("meeting", "call", "sync", "standup", "interview", "zoom")):
+        return "meeting"
+    if any(k in lower for k in ("work", "report", "slides", "email", "pitch", "client", "design", "build", "code", "coding", "backend", "hackathon", "video", "bug")):
+        return "work"
+    if any(k in lower for k in ("grocery", "groceries", "shop", "bank", "laundry", "clean", "errand", "buy")):
+        return "errand"
+    if any(k in lower for k in ("lunch", "dinner", "breakfast", "coffee", "nap", "break", "rest", "cook", "relax", "chill", "fun")):
+        return "break"
+    return "personal"
 
 
-def _normalize_fillers(text: str) -> str:
-    # Remove spoken hesitation fillers while keeping spacing clean
-    cleaned = SPOKEN_FILLERS_RE.sub("", text)
+def _parse_clock_time(hour_str: str, minute_str: str | None, ampm: str | None) -> int | None:
+    hour = int(hour_str)
+    minute = int(minute_str) if minute_str else 0
+    if ampm:
+        ampm = ampm.lower()
+        if ampm == "pm" and hour != 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+    elif hour < 8:
+        hour += 12
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return None
+
+
+def _strip_conversational_fillers(text: str) -> str:
+    """Clean spoken filler words like 'so like', 'um', 'maybe', 'man', 'just'."""
+    cleaned = re.sub(r"\b(?:um+|uh+|erm+|hmm+|you\s+know|i\s+mean|sort\s+of|kind\s+of)\b", " ", text, flags=re.I)
+    cleaned = re.sub(r"\b(?:so\s+right\s+like|so\s+like|like\s+maybe\s+like|like\s+just|just\s+like)\b", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(?:like|man|bro|literally|basically|honestly|probably|maybe)\b", " ", cleaned, flags=re.I)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return cleaned.strip()
+    return cleaned.strip(" ,.;:-")
 
 
-def _parse_explicit_duration(clause: str) -> int | None:
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", clause, re.I)
-    if m:
-        return max(15, int(round(float(m.group(1)) * 60)))
-    m = re.search(r"(\d+)\s*(?:minutes?|mins?)\b", clause, re.I)
-    if m:
-        return max(15, int(m.group(1)))
-    return None
+def _normalize_clean_title(raw_clause: str) -> str:
+    """Turn messy spoken clauses into clean, concise calendar titles."""
+    low = raw_clause.lower()
 
+    # Recognize canonical casual spoken intents cleanly
+    if re.search(r"\b(?:gym|gymming|gyming|work\s*out|workout)\b", low):
+        if "full" in low or "hard" in low or "completely" in low:
+            return "Full-on Gym Session"
+        return "Gym Session"
+    if re.search(r"\b(?:have\s+a\s+fun\s+day|have\s+fun|fun\s+day)\b", low):
+        return "Relax & Fun Time"
+    if re.search(r"\b(?:chill|relax|relaxing|take\s+a\s+break|rest)\b", low) and len(raw_clause.split()) <= 6:
+        return "Rest & Recharge"
 
-def _parse_deadline(clause: str) -> str | None:
-    m = re.search(
-        r"\b(?:before|by|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
-        clause,
-        re.I,
+    t = _strip_conversational_fillers(raw_clause)
+    t = re.sub(
+        r"^(?:today\s+|tomorrow\s+)?(?:i\s+)?(?:still\s+)?(?:just\s+)?(?:focus\s+on\s+)?"
+        r"(?:need\s+to|want\s+to|wanna|have\s+to|gotta|must|should|go\s+to|do|complete|finish)?\s*",
+        "",
+        t,
+        flags=re.IGNORECASE,
     )
-    if not m:
-        return None
-    return _parse_clock_to_hhmm(m.group(1), m.group(2), m.group(3))
-
-
-def _parse_pinned_time(clause: str) -> str | None:
-    # Matches "at 7pm", "at 19:00", "at 3:30 pm"
-    m = re.search(
-        r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
-        clause,
-        re.I,
-    )
-    if not m:
-        return None
-    return _parse_clock_to_hhmm(m.group(1), m.group(2), m.group(3))
-
-
-def _parse_time_window(clause: str) -> tuple[str, int, int] | None:
-    """Detect natural time-of-day preferences like 'in the evening', 'tonight', 'after lunch'."""
-    lower = clause.lower()
-    if any(p in lower for p in ["in the evening", "this evening", "tonight", "at night"]):
-        return ("evening", 18 * 60, DAY_END_MIN)
-    if any(p in lower for p in ["in the afternoon", "this afternoon", "after lunch"]):
-        return ("afternoon", 13 * 60 + 30, 18 * 60)
-    if any(p in lower for p in ["in the morning", "this morning"]):
-        return ("morning", DAY_START_MIN, 12 * 60 + 30)
-    return None
-
-
-def _is_future_day(clause: str) -> str | None:
-    lower = clause.lower()
-    if re.search(r"\btomorrow\b", lower):
-        return "tomorrow"
-    if re.search(r"\bnext\s+week\b", lower):
-        return "next week"
-    return None
-
-
-def _clean_clause(raw: str) -> str:
-    text = raw.strip(" .,!?;:-")
-    for _ in range(5):
-        prev = text
-        for pat in LEAD_IN_PATTERNS:
-            text = re.sub(pat, "", text, flags=re.I).strip(" ,")
-        if text == prev:
-            break
-    # Strip trailing filler conjunctions and fluff
-    text = re.sub(r"\b(?:etc\.?|if i have time|today)\b", "", text, flags=re.I)
-    text = re.sub(r"\s+\b(?:and|or|so|but|also)\s*$", "", text, flags=re.I)
-    text = re.sub(r"\s{2,}", " ", text).strip(" .,")
-    return text
+    t = re.sub(r"\b(?:etc\.?|if i have time|today|tomorrow|later|completely|full-on)\b", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s{2,}", " ", t).strip(" .,;:-")
+    if not t:
+        return ""
+    return t[0].upper() + t[1:]
 
 
 def _expand_compound_homework(clause: str) -> list[str]:
-    """
-    Expand phrases like 'do my homework for math and physics' or
-    'finish my math and physics homework' into separate actionable tasks.
-    Carefully avoids false positives like 'study for 3 hours and finish my essay'.
-    """
-    # Pattern A: "do my homework for math and physics" (only if subjects aren't durations/verbs)
     m = re.search(
-        r"^(.*?\b(?:homework|assignment|revision|notes|quiz|exam)\b)\s+(?:for|on|in)\s+(.+)$",
+        r"^(.*?\b(?:homework|assignment|study|revision|notes)\b)\s+(?:for|on|in)\s+(.+)$",
         clause,
         re.I,
     )
     if m and " and " in m.group(2).lower():
-        base = m.group(1).strip()
+        noun = re.search(r"\b(homework|assignment|study|revision|notes)\b", m.group(1), re.I)
+        noun_word = noun.group(1).title() if noun else "Homework"
         subjects = [s.strip() for s in re.split(r"\s*,\s*|\s+and\s+", m.group(2)) if s.strip()]
-        # Skip if any segment looks like a duration ("3 hours") or has >3 words
-        if len(subjects) >= 2 and all(len(s.split()) <= 3 and not re.search(r"\d+\s*(?:hrs?|hours?|mins?)", s, re.I) for s in subjects):
-            return [f"{base} ({subj})" for subj in subjects]
-
-    # Pattern B: "finish my math and physics homework"
-    m2 = re.search(
-        r"^(?:do|finish|complete|work on)?\s*(?:my\s+)?([a-zA-Z0-9\s]+?\s+and\s+[a-zA-Z0-9\s]+?)\s+(homework|assignments?|studying|revision|readings?)\b(.*)$",
-        clause,
-        re.I,
-    )
-    if m2:
-        subjects = [s.strip() for s in re.split(r"\s*,\s*|\s+and\s+", m2.group(1)) if s.strip()]
-        noun = m2.group(2).strip()
-        tail = m2.group(3).strip()
-        if len(subjects) >= 2 and all(len(s.split()) <= 3 for s in subjects):
-            return [f"{subj.title()} {noun} {tail}".strip() for subj in subjects]
-
+        if len(subjects) >= 2:
+            return [f"{subj.title()} {noun_word}" for subj in subjects]
     return [clause]
 
 
-def extract_tasks_local(text: str) -> list[dict[str, Any]]:
-    normalized = _normalize_fillers(text)
+def _understand_and_extract_offline(
+    transcript: str,
+    existing_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Smarter offline NLP stage:
+    1. Detects if user wants to skip/lighten existing activities.
+    2. Splits into clauses & drops commentary/venting/negated clauses.
+    3. Extracts ONLY genuine actionable tasks with clean titles & deduplication.
+    """
+    lower_full = transcript.lower()
+    wants_lighter_day = any(re.search(pat, lower_full) for pat in LIGHTEN_DAY_PATTERNS)
 
-    # Split on sentence boundaries (avoiding decimals like 1.5), "but", "then", "also"
-    raw_segments = re.split(r"(?<!\d)\.(?!\d)|[!\?\n]+|\b(?:but|then|also)\b", normalized, flags=re.I)
+    suggested_drops: list[str] = []
+    if wants_lighter_day and existing_events:
+        # Suggest lower-priority or afternoon non-break events to clear/move
+        for ev in existing_events:
+            if ev.get("category") != "break" and not ev.get("completed"):
+                suggested_drops.append(ev["title"])
+        suggested_drops = suggested_drops[:3]
 
-    action_pattern = re.compile(
-        r"\b(need|have to|gotta|got to|must|should|want|wanna|remind|finish|do|submit|email|reply|buy|clean|study|edit|gym|workout|call|read|write|prepare|make|homework|assignment|project|slides|report|bug|code|revise|knock out)\b",
-        re.I,
+    # Split transcript on natural clause boundaries
+    raw_clauses = re.split(
+        r"(?:,\s*(?:and\s+)?|\bthen\b|\band\s+also\b|\balso\b|\bbut\b|\bso\s+(?=i\s)|\bso\s+that\b|;|\n+|(?<!\d)\.(?!\d)\s*|[!\?]+)",
+        transcript.strip(),
+        flags=re.IGNORECASE,
     )
 
-    candidates: list[tuple[str, str | None]] = []  # (cleaned_text, future_day_label)
-
-    for seg in raw_segments:
-        seg = seg.strip(" ,;")
-        if not seg or not action_pattern.search(seg):
+    # Further split "X and Y" when both sides are actionable OR when one side is a lighten/skip clause
+    expanded_clauses: list[str] = []
+    for cl in raw_clauses:
+        cl = cl.strip(" .,;:-")
+        if not cl:
             continue
-
-        # Split comma-separated clauses
-        sub_parts = [p.strip() for p in re.split(r",(?=\s*(?:and\s+)?(?:to\s+)?[a-z])", seg, flags=re.I) if p.strip()]
-        for part in sub_parts:
-            if is_blocked_or_non_actionable(part) or is_negated_clause(part):
-                continue
-            if not action_pattern.search(part):
-                continue
-
-            # Check if this clause is explicitly for tomorrow / next week before cleaning strips it
-            future_day = _is_future_day(part)
-
-            # Split on " and " when followed by a new action verb or "tomorrow"/"next week"
-            verb_split = re.split(
-                r"\s+and\s+(?=(?:tomorrow|next\s+week|(?:to\s+)?(?:do|finish|submit|email|reply|buy|clean|study|revise|edit|hit|go|call|read|write|prepare|make|check|work|knock))\b)",
-                part,
-                flags=re.I,
-            )
-
-            for chunk in verb_split:
-                if is_blocked_or_non_actionable(chunk) or is_negated_clause(chunk):
-                    continue
-                chunk_future = _is_future_day(chunk) or future_day
-                cleaned = _clean_clause(chunk)
-                if not cleaned or len(cleaned) < 4 or cleaned.lower() in {"and", "or", "so", "but", "also"}:
-                    continue
-                if is_blocked_or_non_actionable(cleaned):
-                    continue
-
-                for item in _expand_compound_homework(cleaned):
-                    item_clean = _clean_clause(item)
-                    if (
-                        len(item_clean) >= 4
-                        and item_clean.lower() not in {"and", "or", "so", "but", "also"}
-                        and not is_blocked_or_non_actionable(item_clean)
-                    ):
-                        candidates.append((item_clean, chunk_future))
-
-    # Only fall back to raw text if it is safe, non-negated, and actionable
-    if not candidates and normalized:
-        if (
-            not is_blocked_or_non_actionable(normalized)
-            and not is_negated_clause(normalized)
-            and action_pattern.search(normalized)
-        ):
-            fallback = _clean_clause(normalized)
-            if fallback and not is_blocked_or_non_actionable(fallback):
-                candidates = [(fallback[:80], _is_future_day(normalized))]
+        for comp in _expand_compound_homework(cl):
+            and_parts = re.split(r"\s+\band\b\s+", comp, flags=re.IGNORECASE)
+            if len(and_parts) > 1 and (
+                sum(1 for p in and_parts if ACTIONABLE_PATTERNS.search(p)) >= 2
+                or any(re.search(pat, p.lower()) for p in and_parts for pat in LIGHTEN_DAY_PATTERNS)
+            ):
+                expanded_clauses.extend(and_parts)
+            else:
+                expanded_clauses.append(comp)
 
     tasks: list[dict[str, Any]] = []
-    for idx, (clause, future_day) in enumerate(candidates, start=1):
-        lower = clause.lower()
-        duration = _parse_explicit_duration(clause)
-        if duration is None:
-            duration = 45
-            for kw, mins in DURATION_HINTS.items():
-                if kw in lower:
-                    duration = mins
-                    break
+    seen_titles: set[str] = set()
 
-        deadline = _parse_deadline(clause)
-        pinned_time = _parse_pinned_time(clause)
-        window = _parse_time_window(clause)
+    for raw in expanded_clauses:
+        cleaned_check = _strip_conversational_fillers(raw)
+        if len(cleaned_check) < 3:
+            continue
 
-        if deadline or pinned_time or any(w in lower for w in ["urgent", "asap", "submit", "deadline", "forgot", "hardest", "exam"]):
+        # Filter out venting / commentary / emotional reflections
+        if any(re.search(pat, cleaned_check, re.IGNORECASE) for pat in NON_TASK_COMMENTARY_PATTERNS):
+            continue
+
+        # Filter out negated "don't want to do activities" clauses
+        if any(re.search(pat, raw.lower()) for pat in LIGHTEN_DAY_PATTERNS):
+            continue
+
+        # Must contain a genuine actionable verb or activity noun!
+        if not ACTIONABLE_PATTERNS.search(raw):
+            continue
+
+        part = raw
+        duration = 60
+        fixed = False
+        start_min: int | None = None
+        end_min: int | None = None
+        deadline: str | None = None
+
+        # Deadline: "before 5pm", "by 17:00"
+        dl_match = re.search(
+            r"\b(?:before|by|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+            part,
+            flags=re.IGNORECASE,
+        )
+        if dl_match:
+            dl_m = _parse_clock_time(*dl_match.groups())
+            if dl_m is not None:
+                deadline = minutes_to_time(dl_m)
+                part = (part[: dl_match.start()] + part[dl_match.end() :]).strip()
+
+        # Clock range: "from 2pm to 4pm"
+        range_match = re.search(
+            r"\b(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:to|-)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+            part,
+            flags=re.IGNORECASE,
+        )
+        if range_match:
+            h1, m1, ap1, h2, m2, ap2 = range_match.groups()
+            s_m = _parse_clock_time(h1, m1, ap1 or ap2)
+            e_m = _parse_clock_time(h2, m2, ap2 or ap1)
+            if s_m is not None and e_m is not None and e_m > s_m:
+                start_min, end_min = s_m, e_m
+                duration = e_m - s_m
+                fixed = True
+                part = (part[: range_match.start()] + part[range_match.end() :]).strip()
+
+        # Explicit duration: "2 hours", "1.5 hrs", "45 mins", "3 hour"
+        dur_match = re.search(
+            r"\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b",
+            part,
+            flags=re.IGNORECASE,
+        )
+        if dur_match and not fixed:
+            val = float(dur_match.group(1))
+            unit = dur_match.group(2).lower()
+            duration = int(round(val * 60)) if unit.startswith("h") else int(round(val))
+            duration = max(15, min(480, duration))
+            part = (part[: dur_match.start()] + part[dur_match.end() :]).strip()
+        elif not fixed:
+            low = part.lower()
+            if any(k in low for k in ("email", "reply", "text", "call", "message")):
+                duration = 20
+            elif any(k in low for k in ("grocery", "groceries", "clean", "laundry", "cook")):
+                duration = 45
+            elif any(k in low for k in ("nap", "coffee")):
+                duration = 30
+
+        # Single fixed time: "at 3pm"
+        if not fixed:
+            at_match = re.search(
+                r"\b(?:at|@)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+                part,
+                flags=re.IGNORECASE,
+            )
+            if at_match:
+                s_m = _parse_clock_time(*at_match.groups())
+                if s_m is not None:
+                    start_min = s_m
+                    end_min = min(23 * 60 + 59, s_m + duration)
+                    fixed = True
+                    part = (part[: at_match.start()] + part[at_match.end() :]).strip()
+
+        title = _normalize_clean_title(part)
+        if not title or len(title) < 3:
+            continue
+
+        # Deduplicate repeated spoken mentions (e.g. saying "gym" twice in one ramble)
+        norm_key = re.sub(r"[^a-z0-9]+", "", title.lower())
+        if norm_key in seen_titles:
+            continue
+        seen_titles.add(norm_key)
+
+        low_t = title.lower()
+        if deadline or any(k in low_t for k in ("urgent", "submit", "exam", "slides", "hackathon", "pitch")):
             priority = "high"
-        elif any(w in lower for w in ["maybe", "later", "groceries", "clean", "optional"]):
+        elif any(k in low_t for k in ("groceries", "clean", "laundry", "relax", "fun")):
             priority = "low"
         else:
             priority = "medium"
 
-        title = clause[0].upper() + clause[1:] if clause else f"Task {idx}"
-
-        tasks.append({
-            "id": f"task_{idx}",
-            "title": title,
-            "duration_min": duration,
-            "priority": priority,
-            "deadline": deadline,
-            "preferred_start": pinned_time,
-            "time_window": window[0] if window else None,
-            "window_range": [window[1], window[2]] if window else None,
-            "defer_to": future_day,
-            "effort": "high" if duration >= 60 else ("low" if duration <= 25 else "medium"),
-        })
-
-    return tasks
-
-
-# ---------------------------------------------------------------------------
-# 3. Optional BYOK Gemini API Extraction (user provides their own API key)
-# ---------------------------------------------------------------------------
-def analyze_with_gemini(text: str, api_key: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={api_key.strip()}"
-    )
-    prompt = f"""
-You are a voice-to-action-plan assistant. Analyze the user's spoken transcript below.
-Extract:
-1. Their mood/intonation ("tired", "stressed", "energetic", or "neutral"),
-   energy_level ("low", "medium", or "high"), cues (list of words), and a short 1-sentence scheduling strategy.
-2. Concrete actionable tasks mentioned. Split multi-subject tasks (e.g., "math and physics homework" -> two tasks).
-   IMPORTANT RULES:
-   - NEVER create tasks for self-harm, violent, or purely emotional venting phrases (e.g. "kms", "kys", "want to die", "gonna cry").
-   - NEVER create tasks for negated/cancelled items (e.g. "I don't need to go to the gym").
-   - If a task has an exact time ("call mom at 7pm"), set preferred_start to "19:00".
-   - If a task has a time-of-day preference ("in the evening"), set time_window to "morning", "afternoon", or "evening".
-   - If a task is explicitly for tomorrow or next week, set defer_to to "tomorrow" or "next week".
-
-Return ONLY valid JSON with this exact schema:
-{{
-  "mood_analysis": {{
-    "mood": "tired|stressed|energetic|neutral",
-    "energy_level": "low|medium|high",
-    "cues": ["..."],
-    "strategy": "..."
-  }},
-  "tasks": [
-    {{
-      "title": "...",
-      "duration_min": 45,
-      "priority": "high|medium|low",
-      "deadline": "17:00 or null",
-      "preferred_start": "19:00 or null",
-      "time_window": "morning|afternoon|evening|null",
-      "defer_to": "tomorrow|next week|null",
-      "effort": "low|medium|high"
-    }}
-  ]
-}}
-
-Transcript:
-\"\"\"{text}\"\"\"
-""".strip()
-
-    body = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(raw_text)
-
-    window_bounds = {
-        "morning": [DAY_START_MIN, 12 * 60 + 30],
-        "afternoon": [13 * 60 + 30, 18 * 60],
-        "evening": [18 * 60, DAY_END_MIN],
-    }
-
-    mood_analysis = parsed.get("mood_analysis", analyze_mood_local(text))
-    raw_tasks = parsed.get("tasks", [])
-    tasks = []
-    for i, t in enumerate(raw_tasks, start=1):
-        def _clean_null(val):
-            return None if val in (None, "null", "", "None") else val
-
-        tw = _clean_null(t.get("time_window"))
-        tasks.append({
-            "id": f"task_{i}",
-            "title": str(t.get("title", f"Task {i}")).strip(),
-            "duration_min": max(15, int(t.get("duration_min", 45))),
-            "priority": t.get("priority", "medium"),
-            "deadline": _clean_null(t.get("deadline")),
-            "preferred_start": _clean_null(t.get("preferred_start")),
-            "time_window": tw,
-            "window_range": window_bounds.get(tw) if tw else None,
-            "defer_to": _clean_null(t.get("defer_to")),
-            "effort": t.get("effort", "medium"),
-        })
-
-    return mood_analysis, tasks
-
-
-# ---------------------------------------------------------------------------
-# 4. Calendar Gap-Finder & Energy-Aware Scheduler (with Pinned Times & Windows)
-# ---------------------------------------------------------------------------
-def compute_free_slots(
-    events: list[dict[str, Any]],
-    day_start: int = DAY_START_MIN,
-    day_end: int = DAY_END_MIN,
-) -> list[list[int]]:
-    busy = []
-    for ev in events:
-        s = max(day_start, hhmm_to_min(ev["start"]))
-        e = min(day_end, hhmm_to_min(ev["end"]))
-        if e > s:
-            busy.append([s, e])
-    busy.sort(key=lambda x: x[0])
-
-    merged: list[list[int]] = []
-    for s, e in busy:
-        if not merged or s > merged[-1][1]:
-            merged.append([s, e])
-        else:
-            merged[-1][1] = max(merged[-1][1], e)
-
-    free: list[list[int]] = []
-    cursor = day_start
-    for s, e in merged:
-        if s > cursor:
-            free.append([cursor, s])
-        cursor = max(cursor, e)
-    if cursor < day_end:
-        free.append([cursor, day_end])
-    return free
-
-
-def _carve_slot(
-    free_slots: list[list[int]],
-    slot_idx: int,
-    task_start: int,
-    task_end: int,
-    buffer_min: int,
-) -> None:
-    """Split/shrink free_slots[slot_idx] around [task_start, task_end + buffer_min]."""
-    slot_start, slot_end = free_slots[slot_idx]
-    replacements: list[list[int]] = []
-    if task_start - buffer_min > slot_start:
-        replacements.append([slot_start, task_start])
-    elif task_start > slot_start:
-        replacements.append([slot_start, task_start])
-
-    after_start = task_end + buffer_min
-    if after_start < slot_end:
-        replacements.append([after_start, slot_end])
-
-    free_slots[slot_idx : slot_idx + 1] = replacements
-
-
-def schedule_tasks_on_calendar(
-    tasks: list[dict[str, Any]],
-    mood_analysis: dict[str, Any],
-    calendar_events: list[dict[str, Any]],
-    current_time_hhmm: str = "09:00",
-) -> dict[str, Any]:
-    energy = mood_analysis.get("energy_level", "medium")
-    buffer_min = 15 if energy == "low" else (10 if energy == "medium" else 0)
-
-    start_cursor = max(DAY_START_MIN, hhmm_to_min(current_time_hhmm))
-    free_slots = compute_free_slots(calendar_events, day_start=start_cursor, day_end=DAY_END_MIN)
-
-    # Separate deferred future-day tasks ("tomorrow", "next week")
-    today_tasks: list[dict[str, Any]] = []
-    deferred_tasks: list[dict[str, Any]] = []
-    for t in tasks:
-        if t.get("defer_to"):
-            deferred_tasks.append({
-                **t,
-                "reason": f"Mentioned for {t['defer_to']} — kept out of today's schedule.",
-            })
-        else:
-            today_tasks.append(t)
-
-    # Sort today's tasks:
-    # 1. Pinned exact times first (so they claim their exact spot)
-    # 2. Deadlines next (earliest deadline first)
-    # 3. Priority (high > medium > low)
-    # 4. Energy pacing (high energy -> longest first; low energy -> shorter first)
-    priority_rank = {"high": 0, "medium": 1, "low": 2}
-
-    def sort_key(t: dict[str, Any]):
-        has_pin = 0 if t.get("preferred_start") else 1
-        has_dl = 0 if t.get("deadline") else 1
-        dl = hhmm_to_min(t["deadline"]) if t.get("deadline") else 9999
-        pr = priority_rank.get(t.get("priority", "medium"), 1)
-        dur = t.get("duration_min", 45)
-        dur_order = -dur if energy == "high" else dur
-        return (has_pin, has_dl, dl, pr, dur_order)
-
-    ordered_tasks = sorted(today_tasks, key=sort_key)
-
-    scheduled: list[dict[str, Any]] = []
-    unscheduled: list[dict[str, Any]] = []
-
-    for task in ordered_tasks:
-        dur = task["duration_min"]
-        deadline_min = hhmm_to_min(task["deadline"]) if task.get("deadline") else None
-        pinned_min = hhmm_to_min(task["preferred_start"]) if task.get("preferred_start") else None
-        window_range = task.get("window_range")  # [win_start, win_end] or None
-
-        placed = False
-
-        # Pass 1: Exact pinned time (e.g., "call mom at 7pm")
-        if pinned_min is not None:
-            for i, (slot_start, slot_end) in enumerate(free_slots):
-                if slot_start <= pinned_min and pinned_min + dur <= slot_end:
-                    task_start = pinned_min
-                    task_end = pinned_min + dur
-                    scheduled.append({
-                        **task,
-                        "start": min_to_hhmm(task_start),
-                        "end": min_to_hhmm(task_end),
-                        "type": "planned_task",
-                        "reason": f"pinned at requested time ({task['preferred_start']})",
-                    })
-                    _carve_slot(free_slots, i, task_start, task_end, buffer_min)
-                    placed = True
-                    break
-
-        # Pass 2: Time-of-day window preference (e.g., "in the evening" >= 18:00)
-        if not placed and window_range:
-            win_start, win_end = window_range
-            for i, (slot_start, slot_end) in enumerate(free_slots):
-                eff_start = max(slot_start, win_start)
-                eff_end = min(slot_end, win_end)
-                if deadline_min:
-                    eff_end = min(eff_end, deadline_min)
-                if eff_end - eff_start >= dur:
-                    task_start = eff_start
-                    task_end = task_start + dur
-                    scheduled.append({
-                        **task,
-                        "start": min_to_hhmm(task_start),
-                        "end": min_to_hhmm(task_end),
-                        "type": "planned_task",
-                        "reason": f"matched preferred {task['time_window']} window",
-                    })
-                    _carve_slot(free_slots, i, task_start, task_end, buffer_min)
-                    placed = True
-                    break
-
-        # Pass 3: General earliest open slot respecting deadline
-        if not placed:
-            for i, (slot_start, slot_end) in enumerate(free_slots):
-                eff_end = min(slot_end, deadline_min) if deadline_min else slot_end
-                if eff_end - slot_start >= dur:
-                    task_start = slot_start
-                    task_end = task_start + dur
-
-                    reason_parts = []
-                    if task.get("deadline"):
-                        reason_parts.append(f"before {task['deadline']} deadline")
-                    if pinned_min is not None:
-                        reason_parts.append(f"requested {task['preferred_start']} was busy, moved to nearest gap")
-                    if energy == "low":
-                        reason_parts.append("paced with 15-min recovery buffer")
-                    elif energy == "high":
-                        reason_parts.append("slotted early for peak focus")
-                    else:
-                        reason_parts.append("fits cleanly in open gap")
-
-                    scheduled.append({
-                        **task,
-                        "start": min_to_hhmm(task_start),
-                        "end": min_to_hhmm(task_end),
-                        "type": "planned_task",
-                        "reason": "; ".join(reason_parts),
-                    })
-                    _carve_slot(free_slots, i, task_start, task_end, buffer_min)
-                    placed = True
-                    break
-
-        if not placed:
-            unscheduled.append({
-                **task,
-                "reason": (
-                    f"No {dur}-min slot available before {task['deadline']}."
-                    if task.get("deadline")
-                    else f"Not enough free time left today ({dur} min needed) — consider moving to tomorrow."
-                ),
-            })
-
-    combined_timeline = [
-        {**ev, "type": "fixed_event"} for ev in calendar_events
-    ] + scheduled
-    combined_timeline.sort(key=lambda x: hhmm_to_min(x["start"]))
-
-    # Realism evaluation (compatible with teammate's new UI)
-    total_free_before = sum(
-        e - s for s, e in compute_free_slots(calendar_events, day_start=start_cursor, day_end=DAY_END_MIN)
-    )
-    total_requested_min = sum(t.get("duration_min", 45) for t in today_tasks)
-    total_buffer_min = buffer_min * max(0, len(today_tasks) - 1)
-    total_needed_min = total_requested_min + total_buffer_min
-    unscheduled_min = sum(t.get("duration_min", 45) for t in unscheduled)
-    is_realistic = len(unscheduled) == 0 and len(today_tasks) > 0
-    utilization_pct = (
-        min(100, round((total_requested_min / total_free_before) * 100))
-        if total_free_before > 0
-        else (100 if total_requested_min > 0 else 0)
-    )
-
-    if len(today_tasks) == 0:
-        if deferred_tasks:
-            realism_summary = (
-                f"No tasks for today — {len(deferred_tasks)} task(s) noted for later (Tomorrow / Next Week)."
-            )
-        else:
-            realism_summary = "No actionable tasks were detected. Try describing what you need to get done."
-    elif is_realistic:
-        if utilization_pct >= 85:
-            realism_summary = (
-                f"Realistic, though tight ({utilization_pct}% of your free time used). "
-                "Ready to add to your calendar!"
-            )
-        else:
-            realism_summary = (
-                f"Realistic! All {len(scheduled)} task(s) fit comfortably into your open slots "
-                f"({total_requested_min} min needed out of {total_free_before} min free)."
-            )
-    else:
-        deficit = max(unscheduled_min, total_needed_min - total_free_before)
-        realism_summary = (
-            f"Not realistic as-is — {len(unscheduled)} task(s) ({unscheduled_min} min) can't fit "
-            f"in the remaining open slots (~{deficit} min short). "
-            "Rearrange your tasks, shorten durations, push overflow to Tomorrow, or free up an existing event."
+        tasks.append(
+            {
+                "temp_id": uuid.uuid4().hex[:8],
+                "title": title,
+                "start_time": minutes_to_time(start_min) if start_min is not None else "09:00",
+                "end_time": minutes_to_time(end_min) if end_min is not None else minutes_to_time(9 * 60 + duration),
+                "duration_minutes": duration,
+                "category": _guess_category(title),
+                "priority": priority,
+                "fixed": fixed,
+                "deadline": deadline,
+                "notes": f"Deadline {deadline}" if deadline else "",
+                "source": "ai",
+            }
         )
 
+    if tasks:
+        titles_str = ", ".join(t["title"] for t in tasks)
+        cleaned_intent = (
+            f"Focus on {titles_str}" + (" while lightening other activities." if wants_lighter_day else ".")
+        )
+    elif wants_lighter_day:
+        cleaned_intent = "You want to lighten or skip some activities today and take it easy."
+    else:
+        cleaned_intent = "No specific actionable tasks were detected in that input."
+
     return {
-        "is_realistic": is_realistic,
-        "realism_summary": realism_summary,
-        "stats": {
-            "total_free_min": total_free_before,
-            "total_requested_min": total_requested_min,
-            "unscheduled_min": unscheduled_min,
-            "utilization_pct": utilization_pct,
-            "buffer_min": buffer_min,
-        },
-        "scheduled_tasks": scheduled,
-        "unscheduled_tasks": unscheduled,
-        "deferred_tasks": deferred_tasks,
-        "combined_timeline": combined_timeline,
-        "remaining_free_slots": [
-            {"start": min_to_hhmm(s), "end": min_to_hhmm(e), "duration_min": e - s}
+        "cleaned_intent": cleaned_intent,
+        "wants_lighter_day": wants_lighter_day,
+        "suggested_events_to_drop": suggested_drops,
+        "tasks": tasks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# True Multi-Stage Gemini API Execution (Stage 2A -> Stage 2B)
+# ---------------------------------------------------------------------------
+def _run_gemini_pipeline(
+    transcript: str,
+    target_date_str: str,
+    existing_events: list[dict[str, Any]],
+    free_slots: list[tuple[int, int]],
+    settings: dict[str, Any],
+    api_key: str,
+    now: datetime,
+    vocal_tone_override: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """
+    Runs true 2-call Gemini reasoning:
+      Call 1 (Stage 2A): Process raw speech/text -> clean intent, filter out commentary/venting,
+                         identify ONLY genuine tasks & any request to drop existing events.
+      Call 2 (Stage 2B): Logical scheduling & realism check against existing events,
+                         free slots, wake/sleep hours, and user energy.
+    """
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key.strip())
+    candidates = get_gemini_model_candidates()
+
+    existing_json = json.dumps(
+        [
+            {
+                "title": e["title"],
+                "start_time": e["start_time"],
+                "end_time": e["end_time"],
+                "category": e.get("category", "personal"),
+            }
+            for e in existing_events
+        ],
+        indent=2,
+    ) if existing_events else "None"
+
+    slots_json = json.dumps(
+        [
+            {
+                "start_time": minutes_to_time(s),
+                "end_time": minutes_to_time(e),
+                "minutes": e - s,
+            }
             for s, e in free_slots
         ],
-    }
+        indent=2,
+    ) if free_slots else "None (awake window is completely full or already passed)"
 
-
-def generate_action_plan(
-    transcript: str,
-    calendar_events: list[dict[str, Any]],
-    current_time_hhmm: str = "09:00",
-    gemini_api_key: str | None = None,
-    vocal_tone_override: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    # Validate current_time_hhmm up front
-    hhmm_to_min(current_time_hhmm)
-
-    engine_used = "local_rules"
-    gemini_warning = None
-    safety_notice = detect_safety_concerns(transcript)
-
-    if gemini_api_key and gemini_api_key.strip():
-        try:
-            mood_analysis, tasks = analyze_with_gemini(transcript, gemini_api_key)
-            engine_used = "gemini_byok"
-        except Exception as exc:
-            gemini_warning = f"Gemini API call failed ({exc}); fell back to local rule engine."
-            mood_analysis = analyze_mood_local(transcript)
-            tasks = extract_tasks_local(transcript)
-    else:
-        mood_analysis = analyze_mood_local(transcript)
-        tasks = extract_tasks_local(transcript)
-
-    # Hard safeguard: strip any blocked / self-harm / non-actionable tasks regardless of engine
-    filtered_tasks = [t for t in tasks if not is_blocked_or_non_actionable(t.get("title", ""))]
-    ignored_count = len(tasks) - len(filtered_tasks)
-    tasks = filtered_tasks
-
-    if vocal_tone_override and isinstance(vocal_tone_override, dict) and vocal_tone_override.get("mood"):
-        mood_analysis = {
-            **mood_analysis,
-            **vocal_tone_override,
-            "source": "audio_intonation",
-        }
-
-    if safety_notice:
-        mood_analysis = {
-            **mood_analysis,
-            "mood": "distressed",
-            "energy_level": "low",
-            "strategy": (
-                "High distress detected — ignoring harmful/venting phrases, keeping the schedule light, "
-                "and adding extra recovery buffers."
-            ),
-        }
-
-    schedule_result = schedule_tasks_on_calendar(
-        tasks=tasks,
-        mood_analysis=mood_analysis,
-        calendar_events=calendar_events,
-        current_time_hhmm=current_time_hhmm,
+    vocal_ctx = (
+        f"Vocal tone detected directly from audio: {json.dumps(vocal_tone_override)}"
+        if vocal_tone_override
+        else "No audio vocal tone available — infer mood/energy from word choice."
     )
 
-    return {
-        "engine_used": engine_used,
-        "warning": gemini_warning,
-        "safety_notice": safety_notice,
-        "ignored_unsafe_tasks": ignored_count,
-        "mood_analysis": mood_analysis,
-        "extracted_tasks": tasks,
-        **schedule_result,
+    stage2a_prompt = f"""You are Stage 2A (Intent Understanding & Task Identification) of Voice2Work AI.
+The user just spoke or typed casually about their day. Raw speech often has stutters, filler words ("so like", "um"), venting about yesterday, or minor speech-to-text typos (e.g., "dreaming" when talking about "gymming").
+
+Existing calendar events on {target_date_str}:
+{existing_json}
+
+{vocal_ctx}
+
+User's raw input:
+\"\"\"{transcript}\"\"\"
+
+Your job:
+1. Understand what the user ACTUALLY means (write a crisp 1-sentence `cleaned_intent`).
+2. STRICTLY filter out venting, past-tense remarks, feelings, and filler (e.g. "yesterday was such a horrible day", "I'm so tired man", "so right like wait"). NEVER turn feelings, venting, or vague commentary into a calendar task!
+3. If the user says they want to skip, cancel, or not do some existing activities today, set `wants_lighter_day=true` and list which existing events from their calendar they might want to skip/move in `suggested_events_to_drop`.
+4. Extract ONLY genuine, concrete actionable tasks or activities the user wants to schedule (split multi-subject tasks like "math and physics homework" into separate tasks; merge repeated mentions of the same activity into one clean task with a concise 2-5 word title like "Full-on Gym Session" or "Relax & Fun Time").
+5. If the user mentioned NO actionable activities at all, return `tasks: []`.
+"""
+
+    last_exc: Exception | None = None
+    active_model = candidates[0]
+    intent_parsed: Stage2AIntentSchema | None = None
+
+    for candidate in candidates:
+        try:
+            resp_a = client.models.generate_content(
+                model=candidate,
+                contents=stage2a_prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=Stage2AIntentSchema,
+                    temperature=0.2,
+                ),
+            )
+            intent_parsed = Stage2AIntentSchema.model_validate_json(resp_a.text)
+            active_model = candidate
+            break
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    if intent_parsed is None:
+        raise last_exc or RuntimeError("Gemini Stage 2A failed on all candidate models.")
+
+    mood_dict = intent_parsed.mood_analysis.model_dump()
+    if vocal_tone_override and vocal_tone_override.get("mood"):
+        mood_dict.update(vocal_tone_override)
+
+    # Short-circuit cleanly if Stage 2A found zero actionable tasks
+    if not intent_parsed.tasks:
+        summary = (
+            f"I understood: \"{intent_parsed.cleaned_intent}\" — I didn't add any random tasks because no specific new activity was requested."
+            if intent_parsed.wants_lighter_day
+            else f"I didn't find any actionable tasks to schedule ({intent_parsed.cleaned_intent}). Tell me what activities you want to fit into your day!"
+        )
+        suggestions = []
+        if intent_parsed.suggested_events_to_drop:
+            suggestions.append(
+                f"To lighten your day, consider moving or deleting: {', '.join(intent_parsed.suggested_events_to_drop)}."
+            )
+        else:
+            suggestions.append("Try speaking concrete tasks like 'gym for 1 hour and math homework for 45 mins'.")
+
+        return active_model, {
+            "cleaned_intent": intent_parsed.cleaned_intent,
+            "wants_lighter_day": intent_parsed.wants_lighter_day,
+            "suggested_events_to_drop": intent_parsed.suggested_events_to_drop,
+            "mood_analysis": mood_dict,
+            "proposed_tasks": [],
+            "qualitative_realistic": False,
+            "ai_summary": summary,
+            "suggestions": suggestions,
+        }
+
+    # Stage 2B: Logical Scheduling & Realism Reasoning
+    identified_json = json.dumps([t.model_dump() for t in intent_parsed.tasks], indent=2)
+    stage2b_prompt = f"""You are Stage 2B (Logical Scheduler & Realism Checker) of Voice2Work AI.
+Schedule the identified tasks realistically into the user's day and check if the plan is realistic.
+
+Context:
+- Current local time: {now.strftime('%Y-%m-%d %H:%M')}
+- Target planning date: {target_date_str}
+- User's wake-up time: {settings.get('wake_time', '08:00')}
+- User's sleep time: {settings.get('sleep_time', '22:00')}
+- Preferred break buffer between tasks: {settings.get('buffer_minutes', 10)} minutes
+- User's cleaned intent: {intent_parsed.cleaned_intent}
+- User's mood/energy: {json.dumps(mood_dict)}
+- Wants lighter day: {intent_parsed.wants_lighter_day}
+- Existing events already on {target_date_str}:
+{existing_json}
+- Available free slots on {target_date_str}:
+{slots_json}
+
+Identified tasks to schedule:
+{identified_json}
+
+Scheduling & Realism Logic:
+1. Return ONLY the NEW identified tasks listed above in `scheduled_tasks`. DO NOT include or copy the existing calendar events into `scheduled_tasks` — they are already on the calendar!
+2. Never silently drop any identified task.
+3. Respect `fixed=true` clock times (`requested_start`/`requested_end`) and `deadline` ("before HH:MM").
+4. Place flexible tasks into the available `free_slots` without overlapping existing events, leaving at least {settings.get('buffer_minutes', 10)} min buffer (or 15 min if energy is low).
+5. If the tasks do NOT fit in `free_slots` before sleep time ({settings.get('sleep_time', '22:00')}), place overflow tasks after sleep time (or at their conflicting requested time), set `qualitative_realistic=false`, explain the exact time crunch in `ai_summary`, and give up to 3 concrete rearrangement `suggestions`.
+6. Also check human realism: if the user is tired/low energy and trying to cram 5+ hours of intense work, warn them gently and suggest trimming or deferring to Tomorrow.
+7. If everything fits realistically, set `qualitative_realistic=true` and in `ai_summary` summarize the schedule warmly and explicitly ask: "Are you okay with adding this to your calendar?"
+8. Use strictly 24-hour HH:MM format for start_time, end_time, and deadline.
+"""
+
+    resp_b = client.models.generate_content(
+        model=active_model,
+        contents=stage2b_prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=Stage2BScheduleSchema,
+            temperature=0.2,
+        ),
+    )
+    sched_parsed = Stage2BScheduleSchema.model_validate_json(resp_b.text)
+
+    # Defensive guard: never allow echoed existing calendar events into proposed new tasks
+    existing_sigs = {
+        (str(e.get("title", "")).strip().lower(), str(e.get("start_time", "")).strip(), str(e.get("end_time", "")).strip())
+        for e in existing_events
     }
+    proposed_new = [
+        t.model_dump()
+        for t in sched_parsed.scheduled_tasks
+        if (t.title.strip().lower(), t.start_time.strip(), t.end_time.strip()) not in existing_sigs
+    ]
+
+    suggestions = [s.strip() for s in sched_parsed.suggestions[:3] if s.strip()]
+    if intent_parsed.wants_lighter_day and intent_parsed.suggested_events_to_drop:
+        drop_tip = f"Since you want a lighter day, consider clearing or moving: {', '.join(intent_parsed.suggested_events_to_drop)}."
+        if drop_tip not in suggestions:
+            suggestions.insert(0, drop_tip)
+
+    return active_model, {
+        "cleaned_intent": intent_parsed.cleaned_intent,
+        "wants_lighter_day": intent_parsed.wants_lighter_day,
+        "suggested_events_to_drop": intent_parsed.suggested_events_to_drop,
+        "mood_analysis": mood_dict,
+        "proposed_tasks": proposed_new,
+        "qualitative_realistic": sched_parsed.qualitative_realistic,
+        "ai_summary": sched_parsed.ai_summary.strip(),
+        "suggestions": suggestions[:3],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main Entry Point: generate_plan
+# ---------------------------------------------------------------------------
+def generate_plan(
+    transcript: str,
+    target_date_str: str,
+    existing_events: list[dict[str, Any]],
+    settings: dict[str, Any],
+    gemini_api_key: str | None = None,
+    vocal_tone_override: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    plan_from_override: str | None = None,
+) -> dict[str, Any]:
+    """Run full AI pipeline (Gemini 2-stage reasoning -> deterministic validator) with upgraded offline fallback."""
+    now = now or datetime.now()
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("Please speak or type what you want to plan.")
+
+    free_slots = compute_free_slots(
+        target_date_str,
+        existing_events,
+        settings,
+        now=now,
+        plan_from_override=plan_from_override,
+    )
+    api_key = (gemini_api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+
+    engine = "fallback"
+    model_used = "offline-smart-planner"
+    fallback_reason = ""
+    cleaned_intent = ""
+    wants_lighter_day = False
+    suggested_events_to_drop: list[str] = []
+    ai_summary = ""
+    suggestions: list[str] = []
+    mood_analysis: dict[str, Any] = vocal_tone_override or analyze_mood_local(transcript)
+    proposed_tasks: list[dict[str, Any]] = []
+
+    if api_key and not api_key.startswith("your_"):
+        try:
+            model_used, ai_out = _run_gemini_pipeline(
+                transcript=transcript,
+                target_date_str=target_date_str,
+                existing_events=existing_events,
+                free_slots=free_slots,
+                settings=settings,
+                api_key=api_key,
+                now=now,
+                vocal_tone_override=vocal_tone_override,
+            )
+            cleaned_intent = ai_out["cleaned_intent"]
+            wants_lighter_day = ai_out["wants_lighter_day"]
+            suggested_events_to_drop = ai_out["suggested_events_to_drop"]
+            mood_analysis = ai_out["mood_analysis"]
+            proposed_tasks = ai_out["proposed_tasks"]
+            ai_summary = ai_out["ai_summary"]
+            suggestions = ai_out["suggestions"]
+            engine = "gemini"
+        except Exception as exc:
+            fallback_reason = f"Gemini API error ({type(exc).__name__}: {str(exc)[:140]}); used offline smart planner."
+    else:
+        fallback_reason = "Add GEMINI_API_KEY in .env or Settings to enable Gemini AI (running offline smart planner)."
+
+    if engine == "fallback":
+        offline_out = _understand_and_extract_offline(transcript, existing_events)
+        cleaned_intent = offline_out["cleaned_intent"]
+        wants_lighter_day = offline_out["wants_lighter_day"]
+        suggested_events_to_drop = offline_out["suggested_events_to_drop"]
+        proposed_tasks = auto_fit_tasks(
+            offline_out["tasks"],
+            existing_events=existing_events,
+            target_date_str=target_date_str,
+            settings=settings,
+            mood_analysis=mood_analysis,
+            now=now,
+            plan_from_override=plan_from_override,
+        )
+
+    # Stage 3: Deterministic realism math validation (never lets an invalid overlap slip through!)
+    validation = validate_plan(
+        proposed_items=proposed_tasks,
+        existing_events=existing_events,
+        target_date_str=target_date_str,
+        settings=settings,
+        now=now,
+        plan_from_override=plan_from_override,
+    )
+
+    # Sync summary & suggestions with deterministic validation truth
+    if len(validation["tasks"]) == 0:
+        if not ai_summary:
+            ai_summary = (
+                "No actionable tasks were found in that message. "
+                "Tell me what activities you'd like to schedule (for example: 'gym for 1 hour and math homework')."
+            )
+        if wants_lighter_day and suggested_events_to_drop:
+            suggestions.insert(
+                0,
+                f"You mentioned wanting a lighter day — you can remove or move: {', '.join(suggested_events_to_drop)}.",
+            )
+    elif validation["is_realistic"]:
+        if not ai_summary or engine == "fallback":
+            extra = (
+                f" Since you mentioned wanting a lighter day, you can also clear or move: {', '.join(suggested_events_to_drop)}."
+                if wants_lighter_day and suggested_events_to_drop
+                else ""
+            )
+            ai_summary = (
+                f"This plan looks realistic! All {len(validation['tasks'])} task(s) take "
+                f"{format_duration(validation['required_minutes'])} out of "
+                f"{format_duration(validation['available_minutes'])} free before your "
+                f"{settings.get('sleep_time', '22:00')} sleep time "
+                f"({format_duration(validation['remaining_after_plan_minutes'])} breathing room).{extra} "
+                "Are you okay with adding this to your calendar?"
+            )
+    else:
+        if not ai_summary or engine == "fallback":
+            ai_summary = (
+                f"Hold on — this schedule isn't realistic yet. You're asking for "
+                f"{format_duration(validation['required_minutes'])} with "
+                f"{format_duration(validation['available_minutes'])} available before sleep "
+                f"({len(validation['conflicts'])} issue(s)). Please rearrange, shorten durations, "
+                "or defer overflow tasks to Tomorrow."
+            )
+        if not suggestions:
+            suggestions = [
+                "Move 1–2 lower-priority tasks to Tomorrow with the '→ Tomorrow' button.",
+                "Shorten longer blocks by 15–30 minutes using the −15m button.",
+                "Click '✨ Auto-Fit Into Free Slots' or adjust your wake/sleep hours.",
+            ]
+
+    validation["engine"] = engine
+    validation["model"] = model_used
+    validation["fallback_reason"] = fallback_reason
+    validation["cleaned_intent"] = cleaned_intent
+    validation["wants_lighter_day"] = wants_lighter_day
+    validation["suggested_events_to_drop"] = suggested_events_to_drop
+    validation["mood_analysis"] = mood_analysis
+    validation["ai_summary"] = ai_summary
+    validation["suggestions"] = suggestions[:3]
+    return validation
