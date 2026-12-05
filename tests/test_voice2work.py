@@ -177,3 +177,17 @@ def test_ics_export_endpoint_valid_rfc5545():
     assert r_all.status_code == 200
     assert "BEGIN:VCALENDAR" in r_all.text
     assert "BEGIN:VEVENT" in r_all.text
+
+
+def test_save_transcript_blocks_path_traversal():
+    from fastapi.testclient import TestClient
+    from app import app, OUTPUT_DIR
+
+    client = TestClient(app)
+    r = client.post("/api/save-transcript", json={"text": "hello world", "filename": "../../evil_escape.txt"})
+    assert r.status_code == 200
+    saved_name = r.json()["filename"]
+    assert "/" not in saved_name and "\\" not in saved_name and ".." not in saved_name
+    saved_path = OUTPUT_DIR / saved_name
+    assert saved_path.exists()
+    saved_path.unlink(missing_ok=True)

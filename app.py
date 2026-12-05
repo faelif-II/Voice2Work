@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from datetime import date, datetime, timedelta
+import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,20 +29,38 @@ from storage import (
 from transcriber import get_gemini_model_candidates, transcribe_audio
 
 BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
 OUTPUT_DIR = BASE_DIR / "recordings"
 OUTPUT_DIR.mkdir(exist_ok=True)
+MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB cap
 
-load_dotenv(BASE_DIR / ".env", override=True)
+_env_mtime_cache: float | None = None
+
+
+def _reload_env_if_changed() -> None:
+    global _env_mtime_cache
+    if not ENV_PATH.exists():
+        return
+    try:
+        mtime = ENV_PATH.stat().st_mtime
+    except OSError:
+        return
+    if _env_mtime_cache != mtime:
+        load_dotenv(ENV_PATH, override=True)
+        _env_mtime_cache = mtime
+
+
+_reload_env_if_changed()
 
 app = FastAPI(title="Voice2Work AI — Voice-to-Calendar Day Planner")
 store = EventStore(BASE_DIR / "data" / "calendar.json", seed_demo=True)
 
 
 def _resolve_gemini_key(user_key: str | None = None) -> str | None:
-    """Resolve Gemini API key from request override, OS env, or .env file."""
+    """Resolve Gemini API key from request override, OS env, or mtime-cached .env file."""
     if user_key and user_key.strip():
         return user_key.strip()
-    load_dotenv(BASE_DIR / ".env", override=True)
+    _reload_env_if_changed()
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key and not env_key.startswith("your_"):
         return env_key
@@ -251,7 +270,7 @@ def _ics_escape(text: str) -> str:
 
 def _build_ics_calendar(events_by_date: dict[str, list[dict[str, Any]]], cal_name: str = "Voice2Work Schedule") -> str:
     """Build a valid RFC-5545 .ics calendar file compatible with Google Calendar, Apple Calendar & Outlook."""
-    dtstamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -576,9 +595,14 @@ async def transcribe_endpoint(
     except ValueError:
         iso_date = date.today().isoformat()
 
-    audio_bytes = await audio.read()
+    audio_bytes = await audio.read(MAX_AUDIO_UPLOAD_BYTES + 1)
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Audio file is empty.")
+    if len(audio_bytes) > MAX_AUDIO_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Audio file is too large (maximum allowed size is 25 MB).",
+        )
 
     try:
         result = transcribe_audio(
@@ -617,10 +641,12 @@ async def transcribe_endpoint(
 @app.post("/api/save-transcript")
 async def save_transcript(payload: TranscriptPayload):
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_name = payload.filename or f"transcript_{timestamp}.txt"
-    if not safe_name.endswith(".txt"):
-        safe_name += ".txt"
-    file_path = OUTPUT_DIR / safe_name
+    raw_name = Path(payload.filename).name if payload.filename else f"transcript_{timestamp}.txt"
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).stem).strip("._") or f"transcript_{timestamp}"
+    safe_name = f"{safe_stem}.txt"
+    file_path = (OUTPUT_DIR / safe_name).resolve()
+    if file_path.parent != OUTPUT_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid filename.")
     file_path.write_text(payload.text.strip(), encoding="utf-8")
     return {"status": "success", "filename": safe_name, "text": payload.text.strip()}
 

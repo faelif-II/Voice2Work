@@ -28,7 +28,7 @@ const state = {
   freeSlots: [],
   geminiServerConfigured: false,
   geminiModel: "gemini-2.5-flash",
-  geminiUserKey: localStorage.getItem("v2w_gemini_key") || "",
+  geminiUserKey: sessionStorage.getItem("v2w_gemini_key") || "",
   planFromOverride: localStorage.getItem("v2w_plan_from") || "",
   engineMode: localStorage.getItem("v2w_engine_mode") || "gemini",
   calendarView: localStorage.getItem("v2w_calendar_view") || "day",
@@ -662,6 +662,50 @@ function renderTimeline() {
     }
   }
 
+  // Compute side-by-side columns for overlapping events so nothing gets hidden underneath
+  const sortedEvs = [...state.events].sort(
+    (a, b) => parseTimeToMinutes(a.start_time) - parseTimeToMinutes(b.start_time) ||
+              parseTimeToMinutes(b.end_time) - parseTimeToMinutes(a.end_time)
+  );
+  const layoutMap = new Map(); // id -> { col, totalCols }
+  let cluster = [];
+  let clusterEnd = -1;
+
+  function flushCluster(items) {
+    if (!items.length) return;
+    const colEnds = [];
+    const placed = [];
+    for (const ev of items) {
+      const s = parseTimeToMinutes(ev.start_time);
+      const e = parseTimeToMinutes(ev.end_time);
+      let colIdx = colEnds.findIndex((endMin) => endMin <= s);
+      if (colIdx === -1) {
+        colIdx = colEnds.length;
+        colEnds.push(e);
+      } else {
+        colEnds[colIdx] = e;
+      }
+      placed.push({ id: ev.id, col: colIdx });
+    }
+    const total = Math.max(1, colEnds.length);
+    for (const p of placed) {
+      layoutMap.set(p.id, { col: p.col, totalCols: total });
+    }
+  }
+
+  for (const ev of sortedEvs) {
+    const s = parseTimeToMinutes(ev.start_time);
+    const e = parseTimeToMinutes(ev.end_time);
+    if (cluster.length && s >= clusterEnd) {
+      flushCluster(cluster);
+      cluster = [];
+      clusterEnd = -1;
+    }
+    cluster.push(ev);
+    clusterEnd = Math.max(clusterEnd, e);
+  }
+  flushCluster(cluster);
+
   // Event blocks
   const recentSet = state.justAddedIds || new Set();
   const blocksHtml = state.events.map((ev) => {
@@ -672,11 +716,16 @@ function renderTimeline() {
     const cat = ev.category || "personal";
     const icon = CATEGORY_ICONS[cat] || "✨";
     const isNew = recentSet.has(ev.id);
+    const { col = 0, totalCols = 1 } = layoutMap.get(ev.id) || {};
+    const colStyle =
+      totalCols > 1
+        ? `left: calc(${(col * 100) / totalCols}% + 2px); right: auto; width: calc(${100 / totalCols}% - 6px);`
+        : "";
 
     return `
       <div
         class="cal-block event-block cat-${esc(cat)} ${ev.completed ? "completed" : ""} ${isNew ? "just-added" : ""}"
-        style="top:${topPx + 2}px; height:${heightPx}px;"
+        style="top:${topPx + 2}px; height:${heightPx}px; ${colStyle}"
         onclick="openEditEventModal('${esc(ev.id)}')"
       >
         <div class="cal-block-main">
@@ -1113,7 +1162,7 @@ async function triggerGeneratePlan({ forceOffline = null } = {}) {
     ? setTimeout(() => {
         timedOutToOffline = true;
         controller.abort();
-      }, 15000)
+      }, 22000)
     : null;
 
   const loader = startProcessingOverlay({
@@ -1689,7 +1738,12 @@ function bindSettingsModal() {
       });
       state.geminiUserKey = key;
       state.planFromOverride = overrideTime;
-      localStorage.setItem("v2w_gemini_key", key);
+      if (key) {
+        sessionStorage.setItem("v2w_gemini_key", key);
+      } else {
+        sessionStorage.removeItem("v2w_gemini_key");
+      }
+      localStorage.removeItem("v2w_gemini_key"); // clear any legacy persistent key
       localStorage.setItem("v2w_plan_from", overrideTime);
 
       updateAiStatusChip();

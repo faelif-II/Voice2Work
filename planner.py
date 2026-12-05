@@ -29,7 +29,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
-GEMINI_PIPELINE_TIMEOUT_SEC = float(os.environ.get("GEMINI_TIMEOUT_SEC", "12"))
+GEMINI_PIPELINE_TIMEOUT_SEC = float(os.environ.get("GEMINI_TIMEOUT_SEC", "18"))
 
 from pydantic import BaseModel, Field
 
@@ -1208,8 +1208,38 @@ def _understand_and_extract_offline(
 
 
 # ---------------------------------------------------------------------------
-# True Multi-Stage Gemini API Execution (Stage 2A -> Stage 2B)
+# Unified Single-Call Gemini API Execution (~2x-3x Faster)
 # ---------------------------------------------------------------------------
+class UnifiedGeminiPlanSchema(BaseModel):
+    cleaned_intent: str = Field(
+        description="Crisp 1-sentence summary of what the user actually wants to do today"
+    )
+    wants_lighter_day: bool = Field(
+        default=False,
+        description="True if user wants to skip, cancel, or clear existing calendar events",
+    )
+    suggested_events_to_drop: list[str] = Field(
+        default_factory=list,
+        description="Exact titles of existing calendar events the user wants to cancel/skip/move",
+    )
+    mood_analysis: MoodAnalysisSchema
+    scheduled_tasks: list[ScheduledTaskSchema] = Field(
+        default_factory=list,
+        description="ONLY NEW actionable tasks to add (never echo existing events; never schedule venting/self-harm)",
+    )
+    qualitative_realistic: bool = Field(
+        default=True,
+        description="True if all tasks realistically fit before sleep without burnout/conflicts",
+    )
+    ai_summary: str = Field(
+        description="Warm, concise summary of the plan and realism check; ask confirmation if realistic"
+    )
+    suggestions: list[str] = Field(
+        default_factory=list,
+        description="Up to 3 concrete rearrangement or pacing tips",
+    )
+
+
 def _run_gemini_pipeline(
     transcript: str,
     target_date_str: str,
@@ -1221,11 +1251,9 @@ def _run_gemini_pipeline(
     vocal_tone_override: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
-    Runs true 2-call Gemini reasoning:
-      Call 1 (Stage 2A): Process raw speech/text -> clean intent, filter out commentary/venting,
-                         identify ONLY genuine tasks & any request to drop existing events.
-      Call 2 (Stage 2B): Logical scheduling & realism check against existing events,
-                         free slots, wake/sleep hours, and user energy.
+    Runs a unified single-call Gemini structured reasoning pass:
+    Intent understanding + safety/venting filtering + drop detection + logical scheduling
+    & realism check in ONE fast round-trip (~2-3x faster than 2 sequential calls).
     """
     from google import genai
     from google.genai import types
@@ -1264,149 +1292,88 @@ def _run_gemini_pipeline(
         else "No audio vocal tone available — infer mood/energy from word choice."
     )
 
-    stage2a_prompt = f"""You are Stage 2A (Intent Understanding & Task Identification) of Voice2Work AI.
-The user just spoke or typed casually about their day. Raw speech often has stutters, filler words ("so like", "um"), venting about yesterday, or minor speech-to-text typos (e.g., "dreaming" when talking about "gymming").
+    unified_prompt = f"""You are Voice2Work AI (Intent Understanding + Logical Scheduler & Realism Checker).
+Analyze the user's casual speech/text AND schedule ONLY their genuine new tasks into their open calendar slots in one structured pass.
 
-Existing calendar events on {target_date_str}:
+Context:
+- Current local time: {now.strftime('%Y-%m-%d %H:%M')}
+- Target planning date: {target_date_str}
+- Wake-up time: {settings.get('wake_time', '08:00')} | Sleep time: {settings.get('sleep_time', '22:00')}
+- Preferred break buffer between tasks: {settings.get('buffer_minutes', 10)} minutes
+- {vocal_ctx}
+- Existing events already on {target_date_str}:
 {existing_json}
-
-{vocal_ctx}
+- Available free slots on {target_date_str}:
+{slots_json}
 
 User's raw input:
 \"\"\"{transcript}\"\"\"
 
-Your job:
-1. Understand what the user ACTUALLY means (write a crisp 1-sentence `cleaned_intent`).
-2. STRICTLY filter out venting, past-tense remarks, feelings, and filler (e.g. "yesterday was such a horrible day", "I'm so tired man", "so right like wait"). NEVER turn feelings, venting, or vague commentary into a calendar task!
-3. If the user says they want to skip, cancel, or not do some existing activities today, set `wants_lighter_day=true` and list which existing events from their calendar they might want to skip/move in `suggested_events_to_drop`.
-4. Extract ONLY genuine, concrete actionable tasks or activities the user wants to schedule (split multi-subject tasks like "math and physics homework" into separate tasks; merge repeated mentions of the same activity into one clean task with a concise 2-5 word title like "Full-on Gym Session" or "Relax & Fun Time").
-5. If the user mentioned NO actionable activities at all, return `tasks: []`.
+Rules:
+1. Write a crisp 1-sentence `cleaned_intent` capturing what the user actually means (fix obvious STT typos like "dreaming" -> "gymming").
+2. STRICTLY filter out venting, past-tense remarks, feelings, filler, negated tasks ("I don't need to go to the gym"), and self-harm/distress slang ("kms", "kys", "want to die"). NEVER turn those into tasks!
+3. If the user wants to cancel/skip/clear existing events, set `wants_lighter_day=true` and list the matching existing event titles in `suggested_events_to_drop`.
+4. Return ONLY NEW actionable tasks in `scheduled_tasks` (split multi-subject homework like "math and physics" into separate tasks; merge repeated mentions; DO NOT echo existing events).
+5. Place flexible tasks into `free_slots` without overlapping remaining existing events, respecting exact requested times, deadlines ("before HH:MM"), and break buffers (15 min if tired/low energy).
+6. If tasks overflow past sleep time ({settings.get('sleep_time', '22:00')}), set `qualitative_realistic=false` and give up to 3 concrete suggestions. If realistic, set `qualitative_realistic=true` and ask: "Are you okay with adding this to your calendar?"
+7. Use strictly 24-hour HH:MM format for start_time, end_time, and deadline.
 """
 
     last_exc: Exception | None = None
     active_model = candidates[0]
-    intent_parsed: Stage2AIntentSchema | None = None
+    parsed: UnifiedGeminiPlanSchema | None = None
 
     for candidate in candidates:
         try:
-            resp_a = client.models.generate_content(
+            resp = client.models.generate_content(
                 model=candidate,
-                contents=stage2a_prompt,
+                contents=unified_prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=Stage2AIntentSchema,
+                    response_schema=UnifiedGeminiPlanSchema,
                     temperature=0.2,
                 ),
             )
-            intent_parsed = Stage2AIntentSchema.model_validate_json(resp_a.text)
+            parsed = UnifiedGeminiPlanSchema.model_validate_json(resp.text)
             active_model = candidate
             break
         except Exception as exc:
             last_exc = exc
             continue
 
-    if intent_parsed is None:
-        raise last_exc or RuntimeError("Gemini Stage 2A failed on all candidate models.")
+    if parsed is None:
+        raise last_exc or RuntimeError("Gemini unified planner failed on all candidate models.")
 
-    mood_dict = intent_parsed.mood_analysis.model_dump()
+    mood_dict = parsed.mood_analysis.model_dump()
     if vocal_tone_override and vocal_tone_override.get("mood"):
         mood_dict.update(vocal_tone_override)
 
-    # Short-circuit cleanly if Stage 2A found zero actionable tasks
-    if not intent_parsed.tasks:
-        summary = (
-            f"I understood: \"{intent_parsed.cleaned_intent}\" — I didn't add any random tasks because no specific new activity was requested."
-            if intent_parsed.wants_lighter_day
-            else f"I didn't find any actionable tasks to schedule ({intent_parsed.cleaned_intent}). Tell me what activities you want to fit into your day!"
-        )
-        suggestions = []
-        if intent_parsed.suggested_events_to_drop:
-            suggestions.append(
-                f"To lighten your day, consider moving or deleting: {', '.join(intent_parsed.suggested_events_to_drop)}."
-            )
-        else:
-            suggestions.append("Try speaking concrete tasks like 'gym for 1 hour and math homework for 45 mins'.")
-
-        return active_model, {
-            "cleaned_intent": intent_parsed.cleaned_intent,
-            "wants_lighter_day": intent_parsed.wants_lighter_day,
-            "suggested_events_to_drop": intent_parsed.suggested_events_to_drop,
-            "mood_analysis": mood_dict,
-            "proposed_tasks": [],
-            "qualitative_realistic": False,
-            "ai_summary": summary,
-            "suggestions": suggestions,
-        }
-
-    # Stage 2B: Logical Scheduling & Realism Reasoning
-    identified_json = json.dumps([t.model_dump() for t in intent_parsed.tasks], indent=2)
-    stage2b_prompt = f"""You are Stage 2B (Logical Scheduler & Realism Checker) of Voice2Work AI.
-Schedule the identified tasks realistically into the user's day and check if the plan is realistic.
-
-Context:
-- Current local time: {now.strftime('%Y-%m-%d %H:%M')}
-- Target planning date: {target_date_str}
-- User's wake-up time: {settings.get('wake_time', '08:00')}
-- User's sleep time: {settings.get('sleep_time', '22:00')}
-- Preferred break buffer between tasks: {settings.get('buffer_minutes', 10)} minutes
-- User's cleaned intent: {intent_parsed.cleaned_intent}
-- User's mood/energy: {json.dumps(mood_dict)}
-- Wants lighter day: {intent_parsed.wants_lighter_day}
-- Existing events already on {target_date_str}:
-{existing_json}
-- Available free slots on {target_date_str}:
-{slots_json}
-
-Identified tasks to schedule:
-{identified_json}
-
-Scheduling & Realism Logic:
-1. Return ONLY the NEW identified tasks listed above in `scheduled_tasks`. DO NOT include or copy the existing calendar events into `scheduled_tasks` — they are already on the calendar!
-2. Never silently drop any identified task.
-3. Respect `fixed=true` clock times (`requested_start`/`requested_end`) and `deadline` ("before HH:MM").
-4. Place flexible tasks into the available `free_slots` without overlapping existing events, leaving at least {settings.get('buffer_minutes', 10)} min buffer (or 15 min if energy is low).
-5. If the tasks do NOT fit in `free_slots` before sleep time ({settings.get('sleep_time', '22:00')}), place overflow tasks after sleep time (or at their conflicting requested time), set `qualitative_realistic=false`, explain the exact time crunch in `ai_summary`, and give up to 3 concrete rearrangement `suggestions`.
-6. Also check human realism: if the user is tired/low energy and trying to cram 5+ hours of intense work, warn them gently and suggest trimming or deferring to Tomorrow.
-7. If everything fits realistically, set `qualitative_realistic=true` and in `ai_summary` summarize the schedule warmly and explicitly ask: "Are you okay with adding this to your calendar?"
-8. Use strictly 24-hour HH:MM format for start_time, end_time, and deadline.
-"""
-
-    resp_b = client.models.generate_content(
-        model=active_model,
-        contents=stage2b_prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=Stage2BScheduleSchema,
-            temperature=0.2,
-        ),
-    )
-    sched_parsed = Stage2BScheduleSchema.model_validate_json(resp_b.text)
-
-    # Defensive guard: never allow echoed existing calendar events into proposed new tasks
+    # Defensive guards: never allow echoed existing events or distress/self-harm terms into tasks
     existing_sigs = {
         (str(e.get("title", "")).strip().lower(), str(e.get("start_time", "")).strip(), str(e.get("end_time", "")).strip())
         for e in existing_events
     }
     proposed_new = [
         t.model_dump()
-        for t in sched_parsed.scheduled_tasks
+        for t in parsed.scheduled_tasks
         if (t.title.strip().lower(), t.start_time.strip(), t.end_time.strip()) not in existing_sigs
+        and not any(pat.search(t.title) for pat in DISTRESS_PATTERNS)
     ]
 
-    suggestions = [s.strip() for s in sched_parsed.suggestions[:3] if s.strip()]
-    if intent_parsed.wants_lighter_day and intent_parsed.suggested_events_to_drop:
-        drop_tip = f"Since you want a lighter day, consider clearing or moving: {', '.join(intent_parsed.suggested_events_to_drop)}."
+    suggestions = [s.strip() for s in parsed.suggestions[:3] if s.strip()]
+    if parsed.wants_lighter_day and parsed.suggested_events_to_drop:
+        drop_tip = f"Since you want a lighter day, consider clearing or moving: {', '.join(parsed.suggested_events_to_drop)}."
         if drop_tip not in suggestions:
             suggestions.insert(0, drop_tip)
 
     return active_model, {
-        "cleaned_intent": intent_parsed.cleaned_intent,
-        "wants_lighter_day": intent_parsed.wants_lighter_day,
-        "suggested_events_to_drop": intent_parsed.suggested_events_to_drop,
+        "cleaned_intent": parsed.cleaned_intent,
+        "wants_lighter_day": parsed.wants_lighter_day,
+        "suggested_events_to_drop": parsed.suggested_events_to_drop,
         "mood_analysis": mood_dict,
         "proposed_tasks": proposed_new,
-        "qualitative_realistic": sched_parsed.qualitative_realistic,
-        "ai_summary": sched_parsed.ai_summary.strip(),
+        "qualitative_realistic": parsed.qualitative_realistic and bool(proposed_new),
+        "ai_summary": parsed.ai_summary.strip(),
         "suggestions": suggestions[:3],
     }
 
