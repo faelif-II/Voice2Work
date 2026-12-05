@@ -484,7 +484,52 @@ def schedule_tasks_on_calendar(
     ] + scheduled
     combined_timeline.sort(key=lambda x: hhmm_to_min(x["start"]))
 
+    # Realism evaluation
+    total_free_before = sum(
+        e - s for s, e in compute_free_slots(calendar_events, day_start=start_cursor, day_end=DAY_END_MIN)
+    )
+    total_requested_min = sum(t.get("duration_min", 45) for t in tasks)
+    total_buffer_min = buffer_min * max(0, len(tasks) - 1)
+    total_needed_min = total_requested_min + total_buffer_min
+    unscheduled_min = sum(t.get("duration_min", 45) for t in unscheduled)
+    is_realistic = len(unscheduled) == 0 and len(tasks) > 0
+    utilization_pct = (
+        min(100, round((total_requested_min / total_free_before) * 100))
+        if total_free_before > 0
+        else (100 if total_requested_min > 0 else 0)
+    )
+
+    if len(tasks) == 0:
+        realism_summary = "No actionable tasks were detected. Try describing what you need to get done."
+    elif is_realistic:
+        if utilization_pct >= 85:
+            realism_summary = (
+                f"Realistic, though tight ({utilization_pct}% of your free time used). "
+                "Ready to add to your calendar!"
+            )
+        else:
+            realism_summary = (
+                f"Realistic! All {len(scheduled)} task(s) fit comfortably into your open slots "
+                f"({total_requested_min} min needed out of {total_free_before} min free)."
+            )
+    else:
+        deficit = max(unscheduled_min, total_needed_min - total_free_before)
+        realism_summary = (
+            f"Not realistic as-is — {len(unscheduled)} task(s) ({unscheduled_min} min) can't fit "
+            f"in the remaining open slots (~{deficit} min short). "
+            "Rearrange your tasks, shorten durations, push overflow to Tomorrow, or free up an existing event."
+        )
+
     return {
+        "is_realistic": is_realistic,
+        "realism_summary": realism_summary,
+        "stats": {
+            "total_free_min": total_free_before,
+            "total_requested_min": total_requested_min,
+            "unscheduled_min": unscheduled_min,
+            "utilization_pct": utilization_pct,
+            "buffer_min": buffer_min,
+        },
         "scheduled_tasks": scheduled,
         "unscheduled_tasks": unscheduled,
         "combined_timeline": combined_timeline,
