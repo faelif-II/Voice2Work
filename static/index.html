@@ -117,6 +117,13 @@
           </div>
         </button>
 
+        <!-- Live Recording Waveform + Timer (visible while listening) -->
+        <div id="recording-eq" class="recording-eq hidden" aria-hidden="true">
+          <span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span>
+          <span class="eq-bar"></span><span class="eq-bar"></span>
+          <span id="recording-timer" class="eq-timer">0:00</span>
+        </div>
+
         <h2 id="orb-heading" class="orb-heading">What's your plan for Today?</h2>
         <p id="orb-status" class="orb-status">
           Tap the orb to speak — Gemini transcribes your voice, senses energy &amp; checks realism.
@@ -135,13 +142,14 @@
         <div class="quick-prompts">
           <button type="button" class="prompt-chip" id="demo-tired-btn">😴 Tired Student</button>
           <button type="button" class="prompt-chip" id="demo-realistic-btn">✅ Realistic Plan</button>
+          <button type="button" class="prompt-chip" id="demo-cancel-gym-btn">🧹 Cancel &amp; Gym Only</button>
           <button type="button" class="prompt-chip" id="demo-overbooked-btn">🔥 Overbooked Test</button>
         </div>
 
         <div class="prompt-composer">
           <textarea
             id="transcript-input"
-            placeholder="Speak or type naturally... e.g. 'I need to finish math & physics homework, email Prof Tan, and hit the gym for 1 hour before dinner'"
+            placeholder="Speak or type naturally... (Ctrl+Enter to plan, Space to toggle mic)"
           ></textarea>
 
           <div class="composer-footer">
@@ -153,8 +161,11 @@
               <button id="composer-mic-btn" class="tool-pill" type="button">
                 🎤 Record
               </button>
+              <button id="clear-transcript-btn" class="tool-pill" type="button" title="Clear prompt text">
+                ✕ Clear
+              </button>
             </div>
-            <button id="generate-plan-btn" class="btn btn-dark btn-sm" type="button">
+            <button id="generate-plan-btn" class="btn btn-dark btn-sm" type="button" title="Shortcut: Ctrl + Enter">
               ✨ Plan &amp; Check Realism
             </button>
           </div>
@@ -265,7 +276,12 @@
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <span id="review-engine-badge" class="engine-badge">✨ Gemini AI</span>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span id="review-engine-badge" class="engine-badge">✨ Gemini AI</span>
+            <button id="review-swap-engine-btn" class="btn btn-sm btn-ghost" type="button" title="Re-run this transcript with the other engine">
+              ⚡ Swap to Offline Mode
+            </button>
+          </div>
           <h2 id="review-title">AI Realism Check</h2>
         </div>
         <button id="close-review-btn" class="icon-circle-btn" type="button" aria-label="Close">✕</button>
@@ -284,6 +300,14 @@
       <div id="intent-strip" class="mood-strip hidden" style="margin-bottom:10px;">
         <span class="mood-badge" style="background:var(--sky); color:#fff;">🧠 Understood</span>
         <span id="intent-text"></span>
+      </div>
+      <div id="corrections-strip" class="corrections-strip hidden">
+        <span class="corrections-tag">🔧 AUTO-FIXED</span>
+        <span id="corrections-text"></span>
+      </div>
+      <div id="wake-sleep-strip" class="corrections-strip hidden">
+        <span class="corrections-tag">🌅 WAKE / SLEEP</span>
+        <span id="wake-sleep-text"></span>
       </div>
 
       <div id="mood-strip" class="mood-strip">

@@ -98,6 +98,7 @@ class PlanValidateRequest(BaseModel):
     mood_analysis: dict[str, Any] | None = None
     plan_from_override: str | None = None
     cancel_event_ids: list[str] = []
+    settings_override: dict[str, Any] | None = None
 
 
 class PlanCommitRequest(BaseModel):
@@ -105,6 +106,7 @@ class PlanCommitRequest(BaseModel):
     tasks: list[dict[str, Any]] = []
     deferred_tomorrow: list[dict[str, Any]] = []
     cancel_event_ids: list[str] = []
+    settings_override: dict[str, Any] | None = None
     force: bool = False
     plan_from_override: str | None = None
 
@@ -343,7 +345,11 @@ async def api_validate_plan(req: PlanValidateRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
-    settings = store.get_settings()
+    settings = dict(store.get_settings())
+    if req.settings_override:
+        for k in ("wake_time", "sleep_time"):
+            if req.settings_override.get(k):
+                settings[k] = req.settings_override[k]
     cancel_set = set(req.cancel_event_ids or [])
     existing = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     result = validate_plan(
@@ -367,7 +373,11 @@ async def api_autofit_plan(req: PlanValidateRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
-    settings = store.get_settings()
+    settings = dict(store.get_settings())
+    if req.settings_override:
+        for k in ("wake_time", "sleep_time"):
+            if req.settings_override.get(k):
+                settings[k] = req.settings_override[k]
     cancel_set = set(req.cancel_event_ids or [])
     existing = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     packed = auto_fit_tasks(
@@ -401,6 +411,18 @@ async def api_commit_plan(req: PlanCommitRequest):
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
     settings = store.get_settings()
+    settings_updated = False
+    if req.settings_override:
+        clean_ov = {
+            k: v for k, v in req.settings_override.items()
+            if k in ("wake_time", "sleep_time") and v
+        }
+        if clean_ov:
+            try:
+                settings = store.update_settings(clean_ov)
+                settings_updated = True
+            except ValueError:
+                pass
     cancel_set = set(req.cancel_event_ids or [])
     existing_after_cancel = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     added_main: list[dict[str, Any]] = []
@@ -445,6 +467,8 @@ async def api_commit_plan(req: PlanCommitRequest):
     return {
         "committed_date": iso_date,
         "cancelled_count": cancelled_count,
+        "settings_updated": settings_updated,
+        "settings": settings,
         "added_count": len(added_main),
         "added_events": added_main,
         "deferred_date": tomorrow_iso,

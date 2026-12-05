@@ -589,25 +589,34 @@ function renderTimeline() {
   for (let h = startHour; h < endHour; h++) {
     const rowMin = h * 60;
     const isOutside = rowMin < wakeMin || rowMin >= sleepMin;
+    const hh = String(h).padStart(2, "0");
+    const nextHh = String(Math.min(23, h + 1)).padStart(2, "0");
     rowsHtml += `
-      <div class="hour-row ${isOutside ? "outside-window" : ""}">
-        <span class="hour-label">${String(h).padStart(2, "0")}:00</span>
+      <div
+        class="hour-row timeline-hour-row ${isOutside ? "outside-window" : ""}"
+        onclick="openQuickAddAtHour('${hh}:00', '${nextHh}:00')"
+        title="Click to add an event at ${hh}:00"
+      >
+        <span class="hour-label">${hh}:00</span>
       </div>
     `;
   }
 
   // Current time indicator line when viewing Today
   let nowLineHtml = "";
+  let scrollTargetPx = null;
   if (state.activeDate === state.today) {
     const now = new Date();
     const nowMin = now.getHours() * 60 + now.getMinutes();
     if (nowMin >= startHour * 60 && nowMin <= endHour * 60) {
       const topPx = ((nowMin - startHour * 60) / 60) * PIXELS_PER_HOUR;
       nowLineHtml = `<div class="now-line" style="top:${topPx}px;" title="Current time"></div>`;
+      scrollTargetPx = Math.max(0, topPx - PIXELS_PER_HOUR * 1.5);
     }
   }
 
   // Event blocks
+  const recentSet = state.justAddedIds || new Set();
   const blocksHtml = state.events.map((ev) => {
     const sMin = parseTimeToMinutes(ev.start_time);
     const eMin = parseTimeToMinutes(ev.end_time);
@@ -615,10 +624,11 @@ function renderTimeline() {
     const heightPx = Math.max(38, ((eMin - sMin) / 60) * PIXELS_PER_HOUR - 4);
     const cat = ev.category || "personal";
     const icon = CATEGORY_ICONS[cat] || "✨";
+    const isNew = recentSet.has(ev.id);
 
     return `
       <div
-        class="cal-block cat-${esc(cat)} ${ev.completed ? "completed" : ""}"
+        class="cal-block event-block cat-${esc(cat)} ${ev.completed ? "completed" : ""} ${isNew ? "just-added" : ""}"
         style="top:${topPx + 2}px; height:${heightPx}px;"
         onclick="openEditEventModal('${esc(ev.id)}')"
       >
@@ -652,7 +662,21 @@ function renderTimeline() {
   }).join("");
 
   grid.innerHTML = `${rowsHtml}${nowLineHtml}<div class="events-layer">${blocksHtml}</div>`;
+
+  // Smoothly scroll to current time once on initial Today view
+  if (scrollTargetPx !== null && !state._didAutoScrollToday) {
+    state._didAutoScrollToday = true;
+    const scroller = $("timeline-scroll");
+    if (scroller) scroller.scrollTo({ top: scrollTargetPx, behavior: "smooth" });
+  }
 }
+
+window.openQuickAddAtHour = function(startHHMM, endHHMM) {
+  openAddEventModal();
+  $("event-start-input").value = startHHMM;
+  $("event-end-input").value = endHHMM;
+  $("event-title-input").focus();
+};
 
 /* ---------- Signature Obsidian Checklist Card ---------- */
 
@@ -742,9 +766,23 @@ function bindVoiceOrbAndPlanner() {
       $("transcript-input").value = fullText;
     },
     onStateChange: (isRecording) => {
+      const eq = $("recording-eq");
+      const timerEl = $("recording-timer");
       if (isRecording) {
-        setOrbVisualState("recording", "Listening… tap the orb again to transcribe & check realism.");
+        setOrbVisualState("recording", "Listening… tap the orb (or press Space) to finish & plan.");
+        eq?.classList.remove("hidden");
+        const started = Date.now();
+        if (timerEl) timerEl.textContent = "0:00";
+        clearInterval(state._recTimer);
+        state._recTimer = setInterval(() => {
+          const s = Math.floor((Date.now() - started) / 1000);
+          const mins = Math.floor(s / 60);
+          const secs = String(s % 60).padStart(2, "0");
+          if (timerEl) timerEl.textContent = `${mins}:${secs}`;
+        }, 500);
       } else {
+        clearInterval(state._recTimer);
+        eq?.classList.add("hidden");
         setOrbVisualState("idle");
       }
     },
@@ -863,10 +901,45 @@ function bindVoiceOrbAndPlanner() {
     triggerGeneratePlan();
   });
 
+  $("demo-cancel-gym-btn")?.addEventListener("click", () => {
+    $("transcript-input").value =
+      "I'm exhausted, cancel the whole schedule today and only put a gym session for 1 hour.";
+    triggerGeneratePlan();
+  });
+
   $("demo-overbooked-btn").addEventListener("click", () => {
     $("transcript-input").value =
       "I want to build the entire backend for 4 hours, design the UI for 3 hours, study calculus for 3 hours, shoot a demo video for 2 hours, hit the gym for 1.5 hours, and buy groceries before 6pm.";
     triggerGeneratePlan();
+  });
+
+  $("clear-transcript-btn")?.addEventListener("click", () => {
+    $("transcript-input").value = "";
+    $("transcript-input").focus();
+  });
+
+  // Keyboard shortcuts: Ctrl/Cmd+Enter to plan, Esc to close modals, Space to toggle mic
+  $("transcript-input").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      triggerGeneratePlan();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      ["review-modal", "event-modal", "settings-modal"].forEach((id) => {
+        $(id)?.classList.add("hidden");
+      });
+      return;
+    }
+    if (e.code === "Space" && !e.repeat) {
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      if (tag !== "input" && tag !== "textarea" && tag !== "select" && tag !== "button") {
+        e.preventDefault();
+        state.recorder?.toggle();
+      }
+    }
   });
 
   // Engine mode switcher (Gemini Flash API vs Offline Logic)
@@ -1036,8 +1109,15 @@ async function triggerGeneratePlan({ forceOffline = null } = {}) {
   } catch (err) {
     if (timeoutId) clearTimeout(timeoutId);
     stopProcessingOverlay();
-    if (timedOutToOffline && !useOffline) {
-      showToast("⚡ Gemini took too long — switched to fast offline mode!");
+    const isNetworkErr =
+      err?.name === "AbortError" ||
+      /failed to fetch|networkerror|load failed/i.test(String(err?.message || ""));
+    if ((timedOutToOffline || isNetworkErr) && !useOffline) {
+      state.engineMode = "offline";
+      localStorage.setItem("v2w_engine_mode", "offline");
+      $("mode-gemini-btn")?.classList.remove("active");
+      $("mode-offline-btn")?.classList.add("active");
+      showToast("⚡ Connection issue / timeout — automatically switched to Offline Logic!");
       $("generate-plan-btn").disabled = false;
       return triggerGeneratePlan({ forceOffline: true });
     }
@@ -1056,6 +1136,18 @@ function bindReviewModal() {
   $("cancel-review-btn").addEventListener("click", close);
   $("review-backdrop").addEventListener("click", close);
 
+  $("review-swap-engine-btn")?.addEventListener("click", async () => {
+    if (!state.review) return;
+    const nextMode = state.review.engine === "gemini" ? "offline" : "gemini";
+    state.engineMode = nextMode;
+    localStorage.setItem("v2w_engine_mode", nextMode);
+    $("mode-gemini-btn")?.classList.toggle("active", nextMode === "gemini");
+    $("mode-offline-btn")?.classList.toggle("active", nextMode === "offline");
+    $("review-modal").classList.add("hidden");
+    showToast(nextMode === "offline" ? "⚡ Re-running in Offline Logic mode…" : "✨ Re-running with Gemini Flash…");
+    await triggerGeneratePlan({ forceOffline: nextMode === "offline" });
+  });
+
   $("autofit-btn").addEventListener("click", async () => {
     if (!state.review) return;
     try {
@@ -1067,6 +1159,7 @@ function bindReviewModal() {
           mood_analysis: state.review.mood_analysis,
           plan_from_override: state.planFromOverride || null,
           cancel_event_ids: Array.from(state.selectedCancelIds || []),
+          settings_override: state.review.suggested_settings || null,
         }),
       });
       state.review = { ...state.review, ...res };
@@ -1095,6 +1188,7 @@ function bindReviewModal() {
           tasks,
           deferred_tomorrow: deferred,
           cancel_event_ids: cancelIds,
+          settings_override: state.review.suggested_settings || null,
           force: false,
           plan_from_override: state.planFromOverride || null,
         }),
@@ -1104,12 +1198,15 @@ function bindReviewModal() {
       state.review = null;
       state.deferredTomorrow = [];
       state.selectedCancelIds = new Set();
+      state.justAddedIds = new Set((res.added_events || []).map((e) => e.id));
       await loadDay(state.activeDate);
+      setTimeout(() => { state.justAddedIds = new Set(); }, 2500);
       if (document.body.classList.contains("phone-view")) {
         setPhoneTab("calendar");
       }
 
       const parts = [];
+      if (res.settings_updated) parts.push("updated wake/sleep hours");
       if (res.cancelled_count) parts.push(`cancelled ${res.cancelled_count} event(s)`);
       if (res.added_count) parts.push(`added ${res.added_count} to ${shortDayWord(res.committed_date)}`);
       if (res.deferred_count) parts.push(`scheduled ${res.deferred_count} on Tomorrow`);
@@ -1139,6 +1236,7 @@ async function revalidateReview() {
         mood_analysis: state.review.mood_analysis,
         plan_from_override: state.planFromOverride || null,
         cancel_event_ids: Array.from(state.selectedCancelIds || []),
+        settings_override: state.review.suggested_settings || null,
       }),
     });
     state.review = { ...state.review, ...res };
@@ -1165,6 +1263,10 @@ function renderReviewModal() {
   const isRealistic = !!r.is_realistic;
   $("review-engine-badge").textContent =
     r.engine === "gemini" ? `✨ Gemini AI (${r.model})` : "🧪 Offline Smart Planner";
+  const swapBtn = $("review-swap-engine-btn");
+  if (swapBtn) {
+    swapBtn.textContent = r.engine === "gemini" ? "⚡ Swap to Offline Mode" : "✨ Swap to Gemini Flash";
+  }
   $("review-date-label").textContent = formatReadableDate(r.target_date);
 
   const banner = $("realism-banner");
@@ -1187,6 +1289,32 @@ function renderReviewModal() {
     $("intent-text").textContent = r.cleaned_intent;
   } else {
     intentStrip.classList.add("hidden");
+  }
+
+  // Auto-Fixed Incomprehensible Words Strip
+  const corrStrip = $("corrections-strip");
+  if (corrStrip) {
+    if (r.word_corrections && r.word_corrections.length) {
+      corrStrip.classList.remove("hidden");
+      $("corrections-text").textContent = r.word_corrections.join(" · ");
+    } else {
+      corrStrip.classList.add("hidden");
+    }
+  }
+
+  // Spoken Wake / Sleep Time Adjustment Strip
+  const wsStrip = $("wake-sleep-strip");
+  if (wsStrip) {
+    const ss = r.suggested_settings || {};
+    const wsParts = [];
+    if (ss.wake_time) wsParts.push(`Wake up → ${ss.wake_time}`);
+    if (ss.sleep_time) wsParts.push(`Sleep → ${ss.sleep_time === "23:59" ? "00:00 (Midnight)" : ss.sleep_time}`);
+    if (wsParts.length) {
+      wsStrip.classList.remove("hidden");
+      $("wake-sleep-text").textContent = `${wsParts.join(" · ")} (auto-applied when you confirm)`;
+    } else {
+      wsStrip.classList.add("hidden");
+    }
   }
 
   // Mood / Energy strip

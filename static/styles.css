@@ -2150,3 +2150,83 @@ body.phone-view .month-cell {
   min-height: 58px;
   padding: 4px;
 }
+
+
+/* ---------- UX Polish: Live Recording Equalizer, Auto-Fix Strip, Slot Hover & New-Event Glow ---------- */
+.recording-eq {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin: -4px auto 10px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+.recording-eq.hidden {
+  display: none !important;
+}
+.eq-bar {
+  width: 3px;
+  height: 14px;
+  border-radius: 99px;
+  background: #ef4444;
+  animation: v2w-eq 0.7s ease-in-out infinite alternate;
+}
+.eq-bar:nth-child(2) { animation-delay: 0.15s; height: 20px; }
+.eq-bar:nth-child(3) { animation-delay: 0.3s; height: 10px; }
+.eq-bar:nth-child(4) { animation-delay: 0.45s; height: 18px; }
+.eq-bar:nth-child(5) { animation-delay: 0.6s; height: 12px; }
+@keyframes v2w-eq {
+  from { transform: scaleY(0.35); opacity: 0.6; }
+  to { transform: scaleY(1.15); opacity: 1; }
+}
+.eq-timer {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #f87171;
+  font-variant-numeric: tabular-nums;
+}
+
+.corrections-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  font-size: 12px;
+}
+.corrections-strip.hidden {
+  display: none !important;
+}
+.corrections-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #38bdf8;
+}
+
+.timeline-hour-row {
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.timeline-hour-row:hover {
+  background: rgba(250, 204, 21, 0.06);
+}
+
+@keyframes v2w-pop-glow {
+  0% { transform: scale(0.97); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.65); }
+  50% { transform: scale(1.01); box-shadow: 0 0 0 8px rgba(34, 197, 94, 0); }
+  100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+.event-block.just-added {
+  animation: v2w-pop-glow 0.9s ease-out 2;
+}

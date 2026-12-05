@@ -586,7 +586,7 @@ COMMON_SAFE_WORDS: set[str] = {
     "back", "basically", "because", "been", "being", "better", "book", "break",
     "bring", "build", "busy", "call", "came", "cant", "chapter", "check", "class",
     "classes", "clean", "clear", "code", "come", "could", "cram", "damn", "date",
-    "dead", "definitely", "desk", "didnt", "done", "dont", "down", "drained",
+    "dead", "definitely", "desk", "didnt", "doing", "done", "dont", "down", "drained",
     "drop", "early", "easy", "edit", "else", "energy", "enough", "even", "event",
     "events", "ever", "every", "everything", "exam", "exhausted", "feel", "feeling",
     "felt", "film", "find", "fine", "first", "five", "focus", "focused", "forgot",
@@ -686,6 +686,87 @@ def _is_incomprehensible_gibberish(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Extract Wake-Up & Sleep Time Overrides from Natural Speech
+# ---------------------------------------------------------------------------
+def _parse_spoken_clock(raw: str) -> str | None:
+    low = raw.lower().strip()
+    if "midnight" in low or re.search(r"\b12(?::00)?\s*(?:am|midnight)\b", low):
+        return "23:59"
+    if "noon" in low:
+        return "12:00"
+    word_hours = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    }
+    m = re.search(
+        r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|in\s+the\s+morning|at\s+night|o'?clock)?\b",
+        low,
+    )
+    if not m:
+        return None
+    h_raw, min_raw, suffix = m.groups()
+    h = word_hours.get(h_raw, int(h_raw) if h_raw.isdigit() else None)
+    if h is None:
+        return None
+    mins = int(min_raw) if min_raw else 0
+    suf = (suffix or "").replace(".", "").strip()
+    if "pm" in suf or "night" in suf:
+        if h < 12:
+            h += 12
+    elif "am" in suf or "morning" in suf:
+        if h == 12:
+            h = 0
+    return f"{max(0, min(23, h)):02d}:{max(0, min(59, mins)):02d}"
+
+
+def extract_wake_sleep_from_transcript(transcript: str) -> dict[str, str]:
+    """Detect spoken wake-up and sleep/bedtime adjustments (e.g. 'wake up at 6:00', 'until 12 midnight and call it a day')."""
+    out: dict[str, str] = {}
+    wake_m = re.search(
+        r"\b(?:wake\s+up|waking\s+up|get\s+up)\s+(?:at\s+|around\s+)?([a-z0-9:\.\s]{1,22}?)(?=\s+(?:and|after|then|,|\.|i\b)|$)",
+        transcript,
+        re.I,
+    )
+    if wake_m:
+        parsed = _parse_spoken_clock(wake_m.group(1))
+        if parsed:
+            out["wake_time"] = parsed
+
+    sleep_m = re.search(
+        r"\b(?:sleep|bedtime|go\s+to\s+bed|call\s+it\s+a\s+day)\s+(?:at\s+|around\s+|by\s+)?([a-z0-9:\.\s]{1,22}?)(?=\s+(?:and|after|then|,|\.)|$)",
+        transcript,
+        re.I,
+    )
+    if sleep_m:
+        parsed = _parse_spoken_clock(sleep_m.group(1))
+        if parsed:
+            if parsed < "04:00":
+                parsed = "23:59"
+            out["sleep_time"] = parsed
+
+    if "sleep_time" not in out:
+        mid_m = re.search(
+            r"\b(?:until|till|to)\s+(?:12\s+)?(?:midnight|12(?::00)?\s*am)\b",
+            transcript,
+            re.I,
+        )
+        if mid_m:
+            out["sleep_time"] = "23:59"
+        else:
+            late_sleep = re.search(
+                r"\b(?:until|till)\s+(\d{1,2}(?::\d{2})?\s*(?:pm|at\s+night))\s+(?:and\s+)?(?:call\s+it\s+a\s+day|sleep|bed)\b",
+                transcript,
+                re.I,
+            )
+            if late_sleep:
+                parsed = _parse_spoken_clock(late_sleep.group(1))
+                if parsed:
+                    out["sleep_time"] = parsed
+
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Upgraded Offline Semantic NLP & Intent Engine (Never creates garbage tasks!)
 # ---------------------------------------------------------------------------
 DISTRESS_PATTERNS = [
@@ -730,17 +811,19 @@ NON_TASK_COMMENTARY_PATTERNS = [
     r"^\s*(?:damn|ugh|man|bro|honestly|basically|wait|um+|uh+)\s*$",
     r"^\s*i\s+(?:don'?t|do\s+not)\s+(?:want|wanna|feel\s+like)\b",
     r"^\s*(?:oh\s+no|oh\s+shoot|ugh|damn)\s+(?:my\s+)?(?:exam|quiz|test|deadline)\b",
+    r"^\s*(?:and\s+)?call\s+it\s+a\s+day\s*$",
+    r"^\s*(?:tomorrow\s+|today\s+)?i(?:'m|\s+am)?\s*(?:going\s+to\s+|gonna\s+)?wake\s+up\b",
 ]
 
 # Genuine actionable verbs & nouns required for a clause to become a real task
 ACTIONABLE_PATTERNS = re.compile(
     r"\b("
     r"gym|gymming|gyming|workout|work\s*out|exercise|run|running|jog|jogging|yoga|swim|swimming|walk|lift|train|cardio|basketball|badminton|cycling|stretching|"
-    r"study|studying|revise|revision|homework|assignment|assignments|essay|exam|quiz|read|reading|lecture|tutorial|notes|math|physics|calculus|biology|chemistry|history|algebra|practice|prepare|"
-    r"code|coding|program|build|design|develop|debug|debugging|bug|backend|frontend|hackathon|slides|presentation|pitch|report|project|write|writing|edit|editing|shoot|film|video|"
-    r"email|reply|text|call|meet|meeting|sync|standup|interview|zoom|chat|"
+    r"study|studying|revise|revision|homework|school\s*work|assignment|assignments|essay|exam|quiz|read|reading|lecture|tutorial|notes|math|physics|calculus|biology|chemistry|history|algebra|practice|prepare|"
+    r"code|coding|program|build|design|develop|debug|debugging|bug|backend|frontend|hackathon|slides|presentation|pitch|report|project|write|writing|edit|editing|shoot|film|video|work|"
+    r"email|reply|text|call(?!\s+it\s+a\s+day)|meet|meeting|sync|standup|interview|zoom|chat|"
     r"buy|shop|shopping|groceries|grocery|clean|cleaning|laundry|cook|cooking|meal\s*prep|errand|errands|bank|dentist|doctor|pharmacy|haircut|"
-    r"lunch|dinner|breakfast|coffee|nap|rest|relax|relaxing|chill|chilling|fun\s+day|have\s+fun|hang\s*out|play|game|gaming|movie|watch|meditate|sleep"
+    r"lunch|dinner|breakfast|coffee|nap|rest|relax|relaxing|chill|chilling|scroll|doomscroll|fun\s+day|have\s+fun|hang\s*out|play|game|gaming|movie|watch|meditate|sleep"
     r")\b",
     re.IGNORECASE,
 )
@@ -848,6 +931,14 @@ def _normalize_clean_title(raw_clause: str) -> str:
         return "Relax & Fun Time"
     if re.search(r"\b(?:chill|relax|relaxing|take\s+a\s+break|rest)\b", low) and len(raw_clause.split()) <= 6:
         return "Rest & Recharge"
+    if re.search(r"\b(?:do\s+scroll|doomscroll|scroll)\b", low):
+        return "Scroll & Unwind"
+    if re.search(r"\b(?:eat\s+)?breakfast\b", low) and len(raw_clause.split()) <= 6:
+        return "Breakfast"
+    if re.search(r"\b(?:go\s+for\s+|eat\s+|have\s+)?dinner\b", low) and len(raw_clause.split()) <= 14:
+        return "Dinner"
+    if re.search(r"\b(?:school\s*work|continue\s+(?:doing\s+)?work)\b", low):
+        return "School Work"
 
     t = _strip_conversational_fillers(raw_clause)
     t = re.sub(
@@ -913,9 +1004,9 @@ def _understand_and_extract_offline(
                 suggested_drops.append(ev["title"])
         suggested_drops = suggested_drops[:3]
 
-    # Split transcript on natural clause boundaries
+    # Split transcript on natural clause boundaries (including run-on spoken transitions!)
     raw_clauses = re.split(
-        r"(?:,\s*(?:and\s+)?|\bthen\b|\band\s+also\b|\balso\b|\bbut\b|\bso\s+(?=i\s)|\bso\s+that\b|;|\n+|(?<!\d)\.(?!\d)\s*|[!\?]+)",
+        r"(?:,\s*(?:and\s+)?|\band\s+after\s+that\b|\bafter\s+that\b|\band\s+after\b|\bafter\s+(?=i\s)|\bnow\s+(?:if\s+that'?ll\s+|start\s+to\s+)|\bthen\b|\band\s+also\b|\balso\b|\bbut\b|\bso\s+(?=i\s)|\bso\s+that\b|;|\n+|(?<!\d)\.(?!\d)\s*|[!\?]+)",
         transcript.strip(),
         flags=re.IGNORECASE,
     )
@@ -981,15 +1072,22 @@ def _understand_and_extract_offline(
         end_min: int | None = None
         deadline: str | None = None
 
-        # Deadline: "before 5pm", "by 17:00"
+        # Deadline: "before 5pm", "by 17:00", "until six o'clock", "until 12 midnight"
         dl_match = re.search(
-            r"\b(?:before|by|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+            r"\b(?:before|by|until|till)\s+(?:all\s+the\s+way\s+)?(?:like\s+)?"
+            r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|midnight|noon)"
+            r"(?::(\d{2}))?\s*(am|pm|o'?clock|midnight)?\b",
             part,
             flags=re.IGNORECASE,
         )
         if dl_match:
-            dl_m = _parse_clock_time(*dl_match.groups())
-            if dl_m is not None:
+            raw_dl = dl_match.group(0)
+            parsed_hhmm = _parse_spoken_clock(raw_dl)
+            if parsed_hhmm:
+                dl_m = parse_time_to_minutes(parsed_hhmm)
+                # Spoken "until six o'clock" after lunch means 18:00
+                if dl_m <= 7 * 60 and "am" not in raw_dl.lower() and "morning" not in raw_dl.lower():
+                    dl_m += 12 * 60
                 deadline = minutes_to_time(dl_m)
                 part = (part[: dl_match.start()] + part[dl_match.end() :]).strip()
 
@@ -1400,10 +1498,25 @@ def generate_plan(
     if not transcript:
         raise ValueError("Please speak or type what you want to plan.")
 
+    # Detect spoken wake-up / sleep-time adjustments and apply to effective_settings
+    suggested_settings = extract_wake_sleep_from_transcript(transcript)
+    effective_settings = dict(settings)
+    if suggested_settings.get("wake_time"):
+        effective_settings["wake_time"] = suggested_settings["wake_time"]
+    if suggested_settings.get("sleep_time"):
+        effective_settings["sleep_time"] = suggested_settings["sleep_time"]
+
+    # Ensure wake < sleep
+    if parse_time_to_minutes(effective_settings.get("sleep_time", "22:00")) <= parse_time_to_minutes(
+        effective_settings.get("wake_time", "08:00")
+    ):
+        effective_settings = dict(settings)
+        suggested_settings = {}
+
     free_slots = compute_free_slots(
         target_date_str,
         existing_events,
-        settings,
+        effective_settings,
         now=now,
         plan_from_override=plan_from_override,
     )
@@ -1473,7 +1586,7 @@ def generate_plan(
             offline_out["tasks"],
             existing_events=effective_existing,
             target_date_str=target_date_str,
-            settings=settings,
+            settings=effective_settings,
             mood_analysis=mood_analysis,
             now=now,
             plan_from_override=plan_from_override,
@@ -1490,7 +1603,7 @@ def generate_plan(
         proposed_items=proposed_tasks,
         existing_events=effective_existing,
         target_date_str=target_date_str,
-        settings=settings,
+        settings=effective_settings,
         now=now,
         plan_from_override=plan_from_override,
     )
@@ -1546,6 +1659,7 @@ def generate_plan(
     validation["suggested_events_to_drop"] = suggested_events_to_drop
     validation["events_to_cancel"] = events_to_cancel
     validation["word_corrections"] = word_corrections
+    validation["suggested_settings"] = suggested_settings
     validation["mood_analysis"] = mood_analysis
     validation["ai_summary"] = ai_summary
     validation["suggestions"] = suggestions[:3]

@@ -388,3 +388,30 @@ def test_50_early_wake_custom_settings():
     assert len(r["tasks"]) == 1
     assert r["tasks"][0]["start_time"] >= "06:30"
     assert r["is_realistic"] is True
+
+
+def test_51_spoken_wake_sleep_and_runon_full_day_ramble():
+    transcript = (
+        "Tomorrow I'm going to wake up at 6:00 in the morning and after I'm going to do scroll "
+        "for like 1 hour after I eat breakfast now start to do school work already until lunch "
+        "After I will continue doing work until like six o'clock After that I'll just continue to "
+        "after I'll go for dinner yeah dinner Now if that'll do scroll all the way until 12 midnight and call it a day"
+    )
+    r = generate_plan(
+        transcript=transcript,
+        target_date_str="2026-12-16",
+        existing_events=[],
+        settings=DEFAULT_SETTINGS,
+        gemini_api_key=None,
+        now=TEST_NOW,
+        force_offline=True,
+    )
+    assert r["is_realistic"] is True
+    assert r["suggested_settings"] == {"wake_time": "06:00", "sleep_time": "23:59"}
+    assert r["window_start"] == "06:00"
+    assert r["window_end"] == "23:59"
+    titles = [t["title"].lower() for t in r["tasks"]]
+    assert all("call it a day" not in t for t in titles)
+    assert any("breakfast" in t for t in titles)
+    assert any("school work" in t for t in titles)
+    assert any("dinner" in t for t in titles)
