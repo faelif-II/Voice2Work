@@ -279,10 +279,57 @@ function setCalendarView(view) {
   renderActiveCalendarView();
 }
 
+function buildGoogleCalendarUrl(ev, isoDate) {
+  const ymd = String(isoDate || state.activeDate).replace(/-/g, "");
+  const st = String(ev.start_time || "09:00").replace(":", "") + "00";
+  const et = String(ev.end_time || "10:00").replace(":", "") + "00";
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: ev.title || "Scheduled Event",
+    dates: `${ymd}T${st}/${ymd}T${et}`,
+    details: ev.notes ? `${ev.notes} (Planned with Voice2Work AI)` : "Planned with Voice2Work AI",
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+window.openEventInGoogleCalendar = function(id) {
+  const ev = state.events.find((e) => e.id === id);
+  if (!ev) return;
+  window.open(buildGoogleCalendarUrl(ev, state.activeDate), "_blank", "noopener,noreferrer");
+};
+
 function bindNavigation() {
-  $("nav-cal-day")?.addEventListener("click", () => setCalendarView("day"));
-  $("nav-cal-week")?.addEventListener("click", () => setCalendarView("week"));
-  $("nav-cal-month")?.addEventListener("click", () => setCalendarView("month"));
+  // Export (.ics) dropdown menu
+  const expBtn = $("export-menu-btn");
+  const expMenu = $("export-dropdown");
+  expBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    expMenu?.classList.toggle("hidden");
+  });
+  document.addEventListener("click", () => expMenu?.classList.add("hidden"));
+
+  $("export-day-ics-btn")?.addEventListener("click", () => {
+    expMenu?.classList.add("hidden");
+    const url = `/api/events/export.ics?scope=day&date=${encodeURIComponent(state.activeDate)}`;
+    window.location.href = url;
+    showToast(`📥 Downloading ${state.activeDate}.ics — import into Google Calendar!`);
+  });
+
+  $("export-all-ics-btn")?.addEventListener("click", () => {
+    expMenu?.classList.add("hidden");
+    window.location.href = "/api/events/export.ics?scope=all";
+    showToast("📦 Downloading full calendar (.ics) — ready for Google Calendar!");
+  });
+
+  const switchView = (v) => {
+    setCalendarView(v);
+    if (document.body.classList.contains("phone-view")) {
+      setPhoneTab("calendar");
+    }
+  };
+  $("nav-cal-day")?.addEventListener("click", () => switchView("day"));
+  $("nav-cal-week")?.addEventListener("click", () => switchView("week"));
+  $("nav-cal-month")?.addEventListener("click", () => switchView("month"));
   $("jump-today-btn")?.addEventListener("click", () => loadDay(state.today));
 
   $("prev-day-btn").addEventListener("click", () => {
@@ -644,6 +691,12 @@ function renderTimeline() {
           </div>
         </div>
         <div class="cal-block-actions" onclick="event.stopPropagation()">
+          <button
+            class="mini-icon-btn"
+            type="button"
+            title="Add to Google Calendar"
+            onclick="openEventInGoogleCalendar('${esc(ev.id)}')"
+          >📆</button>
           <button
             class="mini-icon-btn"
             type="button"
@@ -1570,6 +1623,7 @@ function openAddEventModal() {
   $("event-end-input").value = minutesToTime(defStart + 60);
   $("event-notes-input").value = "";
   $("delete-event-btn").classList.add("hidden");
+  $("event-gcal-btn")?.classList.add("hidden");
   $("event-modal").classList.remove("hidden");
   $("event-title-input").focus();
 }
@@ -1586,6 +1640,25 @@ window.openEditEventModal = function(id) {
   $("event-end-input").value = ev.end_time;
   $("event-notes-input").value = ev.notes || "";
   $("delete-event-btn").classList.remove("hidden");
+  const gcalBtn = $("event-gcal-btn");
+  if (gcalBtn) {
+    gcalBtn.classList.remove("hidden");
+    gcalBtn.onclick = () => {
+      window.open(
+        buildGoogleCalendarUrl(
+          {
+            title: $("event-title-input").value.trim() || ev.title,
+            start_time: $("event-start-input").value || ev.start_time,
+            end_time: $("event-end-input").value || ev.end_time,
+            notes: $("event-notes-input").value.trim(),
+          },
+          $("event-date-input").value || state.activeDate
+        ),
+        "_blank",
+        "noopener,noreferrer"
+      );
+    };
+  }
   $("event-modal").classList.remove("hidden");
 };
 

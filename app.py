@@ -9,7 +9,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -236,6 +236,85 @@ async def list_events_range(
         "end": end_iso,
         "events_by_date": events_by_date,
     }
+
+
+def _ics_escape(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def _build_ics_calendar(events_by_date: dict[str, list[dict[str, Any]]], cal_name: str = "Voice2Work Schedule") -> str:
+    """Build a valid RFC-5545 .ics calendar file compatible with Google Calendar, Apple Calendar & Outlook."""
+    dtstamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Voice2Work AI//Schedule Export//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:{_ics_escape(cal_name)}",
+    ]
+
+    for iso_date in sorted(events_by_date.keys()):
+        ymd = iso_date.replace("-", "")
+        for ev in events_by_date[iso_date]:
+            st = ev["start_time"].replace(":", "") + "00"
+            et = ev["end_time"].replace(":", "") + "00"
+            uid = f"{ev.get('id', 'evt')}-{ymd}@voice2work.local"
+            summary = _ics_escape(ev.get("title", "Scheduled Event"))
+            notes = ev.get("notes", "")
+            cat = ev.get("category", "personal")
+            src = "AI Planned" if ev.get("source") == "ai" else "Manual"
+            desc = f"{notes} ({src} via Voice2Work)".strip() if notes else f"{src} via Voice2Work"
+
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:{uid}",
+                f"DTSTAMP:{dtstamp}",
+                f"DTSTART:{ymd}T{st}",
+                f"DTEND:{ymd}T{et}",
+                f"SUMMARY:{summary}",
+                f"DESCRIPTION:{_ics_escape(desc)}",
+                f"CATEGORIES:{_ics_escape(cat.upper())}",
+                "END:VEVENT",
+            ])
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+@app.get("/api/events/export.ics")
+async def export_events_ics(
+    date_str: str | None = Query(default=None, alias="date"),
+    scope: str = Query(default="day", description="'day' or 'all'"),
+):
+    """Download an RFC-5545 .ics file ready to import into Google Calendar, Apple Calendar, or Outlook."""
+    if scope.strip().lower() == "all":
+        events_by_date = store.list_all_events()
+        filename = "voice2work_all_events.ics"
+        cal_name = "Voice2Work Full Schedule"
+    else:
+        raw_date = date_str or date.today().isoformat()
+        try:
+            iso_date = validate_iso_date(raw_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date format, expected YYYY-MM-DD")
+        events_by_date = {iso_date: store.list_events(iso_date)}
+        filename = f"voice2work_{iso_date}.ics"
+        cal_name = f"Voice2Work ({iso_date})"
+
+    ics_content = _build_ics_calendar(events_by_date, cal_name=cal_name)
+    return Response(
+        content=ics_content,
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/events", status_code=201)

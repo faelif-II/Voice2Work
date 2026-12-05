@@ -93,6 +93,28 @@
             <div class="bento-card-sub">Click any block to edit, reschedule, move to Tomorrow, or delete</div>
           </div>
           <div class="timeline-toolbar">
+            <div class="export-menu-wrap">
+              <button id="export-menu-btn" class="btn btn-sm btn-ghost" type="button" title="Download .ics or Export to Google Calendar">
+                📤 Export
+              </button>
+              <div id="export-dropdown" class="export-dropdown hidden" role="menu">
+                <button id="export-day-ics-btn" class="export-item" type="button" role="menuitem">
+                  📥 Download This Day (.ics)
+                </button>
+                <button id="export-all-ics-btn" class="export-item" type="button" role="menuitem">
+                  📦 Download All Days (.ics)
+                </button>
+                <a
+                  class="export-item"
+                  href="https://calendar.google.com/calendar/u/0/r/settings/export"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  role="menuitem"
+                >
+                  🌐 Import into Google Calendar ↗
+                </a>
+              </div>
+            </div>
             <button id="timeline-add-btn" class="btn btn-sm btn-accent" type="button">+ New Block</button>
           </div>
         </div>
@@ -428,8 +450,13 @@
           <input id="event-notes-input" class="field-input" type="text" placeholder="Room, Zoom link, or quick note" />
         </div>
 
-        <div class="modal-footer" style="justify-content:space-between;">
-          <button id="delete-event-btn" class="btn btn-danger-soft btn-sm hidden" type="button">🗑 Delete</button>
+        <div class="modal-footer" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button id="delete-event-btn" class="btn btn-danger-soft btn-sm hidden" type="button">🗑 Delete</button>
+            <button id="event-gcal-btn" class="btn btn-sm btn-ghost hidden" type="button" title="Open pre-filled in Google Calendar">
+              📆 Google Cal ↗
+            </button>
+          </div>
           <div style="display:flex; gap:8px; margin-left:auto;">
             <button id="cancel-event-btn" class="btn btn-ghost" type="button">Cancel</button>
             <button type="submit" class="btn btn-dark">Save Event</button>

@@ -158,3 +158,22 @@ def test_offline_filters_venting_commentary_and_non_tasks(monkeypatch):
     assert any("Gym" in t for t in titles)
     assert any("Fun" in t or "Relax" in t for t in titles)
 
+
+
+def test_ics_export_endpoint_valid_rfc5545():
+    from fastapi.testclient import TestClient
+    from app import app
+
+    client = TestClient(app)
+    r_day = client.get("/api/events/export.ics?scope=day&date=2026-12-05")
+    assert r_day.status_code == 200
+    assert "text/calendar" in r_day.headers.get("content-type", "")
+    assert 'attachment; filename="voice2work_2026-12-05.ics"' in r_day.headers.get("content-disposition", "")
+    body = r_day.text
+    assert "BEGIN:VCALENDAR" in body
+    assert "END:VCALENDAR" in body
+
+    r_all = client.get("/api/events/export.ics?scope=all")
+    assert r_all.status_code == 200
+    assert "BEGIN:VCALENDAR" in r_all.text
+    assert "BEGIN:VEVENT" in r_all.text

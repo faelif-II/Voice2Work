@@ -322,3 +322,14 @@ class EventStore:
             "completed": bool(payload.get("completed", False)),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
+
+    def list_all_events(self) -> dict[str, list[dict[str, Any]]]:
+        """Return all stored events grouped by sorted ISO date."""
+        data = self._read()
+        raw_map = data.get("events", {})
+        result: dict[str, list[dict[str, Any]]] = {}
+        for iso_date in sorted(raw_map.keys()):
+            evs = raw_map.get(iso_date, [])
+            if evs:
+                result[iso_date] = sorted(evs, key=lambda e: (e["start_time"], e["end_time"]))
+        return result
