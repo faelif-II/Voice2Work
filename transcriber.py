@@ -100,7 +100,19 @@ def transcribe_with_whisper(
         if language:
             kwargs["language"] = language
 
-        segments, info = model.transcribe(str(tmp_path), **kwargs)
+        # Decode via PyAV directly into 16kHz mono float32 (compatible with PyAV 19+)
+        import av
+        import numpy as np
+
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+        chunks = []
+        with av.open(str(tmp_path)) as container:
+            for frame in container.decode(audio=0):
+                for rframe in resampler.resample(frame):
+                    chunks.append(rframe.to_ndarray().reshape(-1))
+        audio_input = np.concatenate(chunks).astype(np.float32) if chunks else str(tmp_path)
+
+        segments, info = model.transcribe(audio_input, **kwargs)
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         return {
             "transcript": text,
