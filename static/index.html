@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice2Work — Functional Test Console</title>
+  <style>
+    /* Minimal structural spacing only — teammate owns the final UI */
+    body { font-family: sans-serif; max-width: 960px; margin: 20px auto; padding: 0 12px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    section { border: 1px solid #ccc; padding: 12px; margin-bottom: 16px; }
+    .event-fixed { background: #eee; padding: 6px; margin: 4px 0; }
+    .event-planned { background: #d9f7be; padding: 6px; margin: 4px 0; border-left: 4px solid #389e0d; }
+    .event-overflow { background: #ffccc7; padding: 6px; margin: 4px 0; border-left: 4px solid #cf1322; }
+    button { cursor: pointer; margin-right: 4px; margin-top: 4px; }
+    textarea { width: 100%; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <h2>Voice2Work — Functional Voice-to-Calendar Test Page</h2>
+
+  <!-- 1. Voice Recording & Transcript Section -->
+  <section>
+    <h3>1. Record Voice or Load a Test Case</h3>
+    <div>
+      <button id="recordBtn" type="button">🎤 Start Recording Text</button>
+      <span id="statusText">Idle</span>
+    </div>
+
+    <div style="margin-top: 8px;">
+      <small><strong>Quick Test Cases:</strong></small><br />
+      <button type="button" class="sample-btn" data-text="Damn yesterday was quite tiring but today I still need to do my homework for math and physics etc">
+        😴 Tired Student
+      </button>
+      <button type="button" class="sample-btn" data-text="Oh shoot I totally forgot I have to submit my project slides before 5pm today, and also buy groceries later if I have time">
+        ⏰ Urgent Deadline
+      </button>
+      <button type="button" class="sample-btn" data-text="Need to email Prof Tan about the lab report, reply to Sarah, and hit the gym for 1 hour">
+        🧩 Gap-Filling Errands
+      </button>
+      <button type="button" class="sample-btn" data-text="Feeling pretty pumped today, wanna knock out the hardest coding bug first for 1.5 hours and revise biology">
+        ⚡ High Energy Focus
+      </button>
+    </div>
+
+    <div style="margin-top: 10px;">
+      <label for="transcriptBox"><strong>Transcribed Text:</strong></label><br />
+      <textarea id="transcriptBox" rows="4" placeholder="Click Start Recording Text and speak, or pick a test case above..."></textarea>
+    </div>
+
+    <div style="margin-top: 8px;">
+      <label>
+        Start planning from time:
+        <input id="currentTimeInput" type="time" value="09:00" />
+      </label>
+      &nbsp;|&nbsp;
+      <label>
+        Whisper Model:
+        <select id="whisperModelSelect">
+          <option value="base" selected>base (fast, good accuracy)</option>
+          <option value="small">small (slower, higher accuracy)</option>
+          <option value="tiny">tiny (fastest)</option>
+        </select>
+      </label>
+      &nbsp;|&nbsp;
+      <label>
+        Optional User Gemini API Key (BYOK):
+        <input id="geminiKeyInput" type="password" placeholder="Leave blank for local Whisper" size="26" />
+      </label>
+    </div>
+
+    <div style="margin-top: 8px;">
+      <button id="generatePlanBtn" type="button">⚡ Generate Calendar Plan</button>
+      <button id="saveServerBtn" type="button">💾 Save .txt to Backend</button>
+      <button id="downloadTxtBtn" type="button">⬇️ Download .txt</button>
+    </div>
+  </section>
+
+  <!-- 2. Mock Calendar & Planned Schedule Side-by-Side -->
+  <div class="grid">
+    <!-- Editable Mock Calendar -->
+    <section>
+      <h3>2. Mock Calendar (Editable Busy Blocks)</h3>
+      <div id="calendarList">Loading calendar...</div>
+
+      <hr />
+      <div>
+        <strong>Add Busy Block:</strong><br />
+        <input id="evTitle" type="text" placeholder="Event title (e.g. Dentist)" />
+        <input id="evStart" type="time" value="11:00" />
+        to
+        <input id="evEnd" type="time" value="12:00" />
+        <button id="addEventBtn" type="button">+ Add</button>
+        <button id="resetCalBtn" type="button">↺ Reset Default Day</button>
+      </div>
+    </section>
+
+    <!-- Generated Action Plan & Timeline -->
+    <section>
+      <h3>3. Generated Action Plan & Slotted Timeline</h3>
+      <div id="moodSummary"><em>Stop recording or click "Generate Calendar Plan" to see results.</em></div>
+      <div id="timelineOutput" style="margin-top: 10px;"></div>
+      <div id="overflowOutput" style="margin-top: 10px;"></div>
+    </section>
+  </div>
+
+  <!-- 4. Pre-recorded Audio Upload & Auto-Transcribe -->
+  <section>
+    <h3>4. Pre-recorded Audio File (Transcribe & Auto-Plan)</h3>
+    <input id="audioFileInput" type="file" accept="audio/*" />
+    <button id="transcribeFileBtn" type="button">🎧 Transcribe Audio & Generate Plan</button>
+    <button id="uploadAudioBtn" type="button">Save Audio to Backend</button>
+    <pre id="serverResponse"></pre>
+  </section>
+
+  <script src="/static/recorder.js"></script>
+  <script>
+    const recordBtn = document.getElementById("recordBtn");
+    const statusText = document.getElementById("statusText");
+    const transcriptBox = document.getElementById("transcriptBox");
+    const currentTimeInput = document.getElementById("currentTimeInput");
+    const whisperModelSelect = document.getElementById("whisperModelSelect");
+    const geminiKeyInput = document.getElementById("geminiKeyInput");
+    const generatePlanBtn = document.getElementById("generatePlanBtn");
+    const saveServerBtn = document.getElementById("saveServerBtn");
+    const downloadTxtBtn = document.getElementById("downloadTxtBtn");
+    const calendarList = document.getElementById("calendarList");
+    const evTitle = document.getElementById("evTitle");
+    const evStart = document.getElementById("evStart");
+    const evEnd = document.getElementById("evEnd");
+    const addEventBtn = document.getElementById("addEventBtn");
+    const resetCalBtn = document.getElementById("resetCalBtn");
+    const moodSummary = document.getElementById("moodSummary");
+    const timelineOutput = document.getElementById("timelineOutput");
+    const overflowOutput = document.getElementById("overflowOutput");
+    const audioFileInput = document.getElementById("audioFileInput");
+    const transcribeFileBtn = document.getElementById("transcribeFileBtn");
+    const uploadAudioBtn = document.getElementById("uploadAudioBtn");
+    const serverResponse = document.getElementById("serverResponse");
+
+    // --- 1. Voice Recorder: live preview while speaking, then accurate Whisper/Gemini on Stop ---
+    const recorder = new VoiceToTextRecorder({
+      onTranscriptUpdate: ({ fullText }) => {
+        transcriptBox.value = fullText;
+      },
+      onStateChange: (isRecording) => {
+        if (isRecording) {
+          recordBtn.textContent = "⏹️ Stop Recording & Transcribe";
+          statusText.textContent = "Recording... (Live preview shown; accurate transcription runs on stop)";
+        } else {
+          recordBtn.textContent = "🎤 Start Recording Text";
+        }
+      },
+      onAudioReady: async (audioBlob, previewText) => {
+        statusText.textContent = "Refining transcript with backend audio model...";
+        try {
+          const result = await recorder.transcribeAudioBlob(audioBlob, {
+            filename: "mic_recording.webm",
+            geminiApiKey: geminiKeyInput.value.trim() || null,
+            modelSize: whisperModelSelect.value,
+            autoPlan: true,
+            currentTime: currentTimeInput.value || "09:00",
+          });
+
+          if (result.transcript) {
+            transcriptBox.value = result.transcript;
+          }
+          if (result.plan) {
+            renderPlan(result.plan);
+          }
+          const warn = result.warning ? ` (${result.warning})` : "";
+          statusText.textContent = `Transcribed via ${result.engine}${warn}`;
+        } catch (err) {
+          // Graceful fallback: keep browser preview text and still plan from it
+          statusText.textContent = `Backend transcription error (${err.message}) — using live preview text instead.`;
+          if (previewText) {
+            transcriptBox.value = previewText;
+            runPlanner();
+          }
+        }
+      },
+      onError: (errMsg) => {
+        statusText.textContent = errMsg;
+      }
+    });
+
+    recordBtn.addEventListener("click", () => recorder.toggle());
+
+    // Sample test case buttons
+    document.querySelectorAll(".sample-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        transcriptBox.value = btn.dataset.text;
+        runPlanner();
+      });
+    });
+
+    // --- 2. Mock Calendar Management ---
+    async function loadCalendar() {
+      const res = await fetch("/api/calendar");
+      const data = await res.json();
+      renderCalendar(data.events);
+    }
+
+    function renderCalendar(events) {
+      if (!events.length) {
+        calendarList.innerHTML = "<em>No busy events — whole day is free!</em>";
+        return;
+      }
+      calendarList.innerHTML = events.map((ev) => `
+        <div class="event-fixed">
+          <strong>${ev.start} – ${ev.end}</strong> | ${ev.title}
+          <button type="button" onclick="deleteEvent('${ev.id}')" style="float:right;">✕</button>
+        </div>
+      `).join("");
+    }
+
+    window.deleteEvent = async function(id) {
+      const res = await fetch(`/api/calendar/${id}`, { method: "DELETE" });
+      const data = await res.json();
+      renderCalendar(data.events);
+      if (transcriptBox.value.trim()) runPlanner();
+    };
+
+    addEventBtn.addEventListener("click", async () => {
+      const res = await fetch("/api/calendar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: evTitle.value || "Busy Block",
+          start: evStart.value,
+          end: evEnd.value,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        alert(err.detail || "Could not add event");
+        return;
+      }
+      const data = await res.json();
+      evTitle.value = "";
+      renderCalendar(data.events);
+      if (transcriptBox.value.trim()) runPlanner();
+    });
+
+    resetCalBtn.addEventListener("click", async () => {
+      const res = await fetch("/api/calendar/reset", { method: "POST" });
+      const data = await res.json();
+      renderCalendar(data.events);
+      if (transcriptBox.value.trim()) runPlanner();
+    });
+
+    // --- 3. Generate Calendar-Aware Action Plan ---
+    async function runPlanner() {
+      const text = transcriptBox.value.trim();
+      if (!text) {
+        statusText.textContent = "Record or type something first.";
+        return;
+      }
+      statusText.textContent = "Generating calendar plan...";
+
+      try {
+        const res = await fetch("/api/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: text,
+            current_time: currentTimeInput.value || "09:00",
+            gemini_api_key: geminiKeyInput.value.trim() || null,
+          }),
+        });
+        const plan = await res.json();
+        if (!res.ok) throw new Error(plan.detail || "Planning failed");
+
+        renderPlan(plan);
+        statusText.textContent = `Plan ready (engine: ${plan.engine_used})`;
+      } catch (err) {
+        statusText.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    function renderPlan(plan) {
+      const m = plan.mood_analysis;
+      moodSummary.innerHTML = `
+        <div><strong>Engine:</strong> ${plan.engine_used} ${plan.warning ? `<span style="color:red;">(${plan.warning})</span>` : ""}</div>
+        <div><strong>Detected Mood / Energy:</strong> ${m.mood.toUpperCase()} (${m.energy_level} energy) ${m.cues && m.cues.length ? `— cues: <code>${m.cues.join(", ")}</code>` : ""}</div>
+        <div><strong>Scheduling Strategy:</strong> ${m.strategy}</div>
+      `;
+
+      timelineOutput.innerHTML = "<strong>Updated Day Timeline:</strong>" + plan.combined_timeline.map((item) => {
+        if (item.type === "fixed_event") {
+          return `<div class="event-fixed"><strong>${item.start} – ${item.end}</strong> | [Fixed] ${item.title}</div>`;
+        }
+        return `
+          <div class="event-planned">
+            <strong>${item.start} – ${item.end}</strong> | [Planned • ${item.priority}] <strong>${item.title}</strong> (${item.duration_min}m)<br />
+            <small>↳ ${item.reason}</small>
+          </div>
+        `;
+      }).join("");
+
+      if (plan.unscheduled_tasks && plan.unscheduled_tasks.length) {
+        overflowOutput.innerHTML = "<strong>Could Not Fit Today (Overflow):</strong>" + plan.unscheduled_tasks.map((t) => `
+          <div class="event-overflow">
+            <strong>${t.title}</strong> (${t.duration_min}m) — ${t.reason}
+          </div>
+        `).join("");
+      } else {
+        overflowOutput.innerHTML = "";
+      }
+    }
+
+    generatePlanBtn.addEventListener("click", runPlanner);
+
+    // --- 4. Save / Download / Upload ---
+    saveServerBtn.addEventListener("click", async () => {
+      const text = transcriptBox.value.trim();
+      if (!text) return;
+      const result = await recorder.saveTextToBackend(text);
+      serverResponse.textContent = JSON.stringify(result, null, 2);
+      statusText.textContent = `Saved to backend: ${result.filename}`;
+    });
+
+    downloadTxtBtn.addEventListener("click", () => {
+      const text = transcriptBox.value.trim();
+      if (!text) return;
+      recorder.downloadTextFile("recorded_text.txt", text);
+    });
+
+    transcribeFileBtn.addEventListener("click", async () => {
+      const file = audioFileInput.files[0];
+      if (!file) {
+        statusText.textContent = "Please select an audio file first.";
+        return;
+      }
+      statusText.textContent = `Transcribing ${file.name}...`;
+      try {
+        const result = await recorder.transcribeAudioBlob(file, {
+          filename: file.name,
+          geminiApiKey: geminiKeyInput.value.trim() || null,
+          modelSize: whisperModelSelect.value,
+          autoPlan: true,
+          currentTime: currentTimeInput.value || "09:00",
+        });
+        transcriptBox.value = result.transcript || "";
+        if (result.plan) renderPlan(result.plan);
+        statusText.textContent = `Transcribed ${file.name} via ${result.engine}`;
+      } catch (err) {
+        statusText.textContent = `Error: ${err.message}`;
+      }
+    });
+
+    uploadAudioBtn.addEventListener("click", async () => {
+      const file = audioFileInput.files[0];
+      if (!file) return;
+      const formData = new FormData();
+      formData.append("audio", file);
+      formData.append("transcript", transcriptBox.value.trim());
+
+      const res = await fetch("/api/upload-audio", { method: "POST", body: formData });
+      const data = await res.json();
+      serverResponse.textContent = JSON.stringify(data, null, 2);
+    });
+
+    loadCalendar();
+  </script>
+</body>
+</html>
