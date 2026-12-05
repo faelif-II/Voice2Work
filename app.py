@@ -248,6 +248,11 @@ async def create_plan(req: PlanRequest):
     if effective_start == "auto":
         effective_start = "09:00"
 
+    try:
+        hhmm_to_min(effective_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     result = generate_action_plan(
         transcript=req.transcript,
         calendar_events=calendars[d],
@@ -413,3 +418,8 @@ async def upload_audio(
 
 
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
