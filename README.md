@@ -57,6 +57,53 @@ flowchart LR
 
 ---
 
+## 🧭 How to Use the App
+
+1. **Pick Your Day & Theme:**
+   - Switch between **Today**, **Tomorrow**, or any date using the top pill navigation bar.
+   - Toggle between **Warm Cream Light Mode** and **Obsidian Dark Mode** anytime using the **🌙 / ☀️** switch at the top right.
+2. **Set Your Wake-Up & Sleep Hours:**
+   - Adjust **🌅 Wake Up**, **🌙 Sleep Time**, and **☕ Break Buffer** right on the dashboard.
+   - The visual timeline automatically shades your rest hours, and the AI will **never** schedule tasks outside your awake window (or in the past when planning Today).
+3. **Plan by Voice, Text, or Manually:**
+   - **🎙️ Voice (Recommended):** Tap the glowing **3D AI Voice Orb** (or **🎤 Record**), speak naturally about your day, and tap again to stop. You can also upload a pre-recorded voice memo via **📁 Audio** or click one of the built-in **Demo Chips**.
+   - **⌨️ Type:** Edit or type your plan directly in the prompt box and click **✨ Plan & Check Realism**.
+   - **➕ Manual:** Click **+ Add Manual Event** (or **+ New Block**) to add events yourself, or click any block on the timeline to edit, reschedule, move across dates, or delete it.
+4. **Review the AI Realism Check:**
+   - **✅ If Realistic:** The modal shows what the AI understood (`🧠 Understood`), your detected mood/energy, and remaining breathing room, then asks if you're okay with adding it—click **✅ Yes, Add Plan to Calendar**.
+   - **⚠️ If Overbooked or Conflicting:** Exact overlaps and time shortages are highlighted alongside AI tips. Adjust start/end times inline, tap **`−15m` / `+15m`**, click **→ Tomorrow** to defer overflow tasks, or hit **✨ Auto-Fit Into Free Slots** until it turns green.
+5. **Track & Export Your Day:**
+   - Tick off completed events on the **Day Checklist** card or timeline, and export your schedule to **`.ics` / Google Calendar** whenever you're ready.
+
+---
+
+## 🔑 How to Add Your Own Gemini API Key
+
+Voice2Work uses a **single `GEMINI_API_KEY`** for voice recognition (Gemini Audio STT + vocal tone), intent understanding, and logical realism checking. Get a free key from **[Google AI Studio](https://aistudio.google.com/apikey)**, then choose either method:
+
+### Option A — `.env` File (Recommended for Local Development)
+1. Copy the template file:
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   *(On macOS/Linux: `cp .env.example .env`)*
+2. Open `.env` and paste your key:
+   ```env
+   GEMINI_API_KEY=your_real_gemini_api_key_here
+   GEMINI_MODEL=gemini-3.5-flash
+   ```
+3. Restart/refresh the app—the top-right status pill will turn green (**`Gemini AI Ready`**).
+   > **Privacy note:** `.env` is listed in `.gitignore`, so your personal key is never committed to Git.
+
+### Option B — In-App ⚙️ Settings (Great for Shared Demo Laptops)
+1. Click the **⚙️** icon in the top-right corner of the app.
+2. Paste your key into **🔑 Gemini API Key (optional browser override)** and click **Save Settings**.
+3. Your key is stored only in browser **`sessionStorage`**, so it automatically clears as soon as you close the tab.
+
+> **No API Key?** Leave it blank—Voice2Work automatically runs in **Offline Smart Mode** using local `faster-whisper` (audio) and our upgraded offline NLP planner.
+
+---
+
 ## ⚡ Quick Start (Localhost)
 
 ### 1. Clone the repository
@@ -65,24 +112,13 @@ git clone https://github.com/faelif-II/Voice2Work.git
 cd Voice2Work
 ```
 
-### 2. Configure your Gemini API key
-Copy `.env.example` to `.env` and add your API key from [Google AI Studio](https://aistudio.google.com/apikey):
-
-```powershell
-Copy-Item .env.example .env
-```
-
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.5-flash
-```
-
-> **Tip:** You can also paste an API key anytime inside the in-app **⚙️ Settings** modal—or leave it blank to test **Offline Smart Mode**.
-
-### 3. Install dependencies
+### 2. Install dependencies
 ```bash
 pip install -r requirements.txt
 ```
+
+### 3. Configure your API key (optional)
+Follow [How to Add Your Own Gemini API Key](#-how-to-add-your-own-gemini-api-key) above.
 
 ### 4. Run the web app
 ```bash
@@ -90,6 +126,20 @@ uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 Open **http://localhost:8000** in Chrome or Edge!
+
+---
+
+## 🛠️ Challenges We Faced & How Gemini 4.0 Helped Us Solve Them
+
+Building a reliable voice-to-calendar app under hackathon time pressure surfaced several real engineering hurdles—here is how **Gemini 4.0** helped us diagnose and fix them:
+
+| Challenge We Faced | How Gemini 4.0 Helped Solve It |
+| :--- | :--- |
+| **1. Unifying Two Separate Prototypes** | We started with two separate prototypes (`Voice2Work` for FastAPI voice transcription and `DayFlow AI` for Flask calendar realism). Gemini 4.0 compared both codebases side-by-side and merged the best of both into one cohesive FastAPI app with persistent JSON storage, wake/sleep settings, and a modern bento UI. |
+| **2. Silent `404 ClientError` Breaking Gemini Calls** | Even with a valid API key in `.env`, the app kept falling back to offline mode because `gemini-2.5-flash` was retired (`404 NOT_FOUND`). Gemini 4.0 diagnosed the exact API error, verified live audio + structured JSON support on `gemini-3.5-flash` / `gemini-3.5-flash-lite`, and added automatic model fallback. |
+| **3. Casual Speech & Venting Turned Into Fake Tasks** | Conversational rambles like *"Like yesterday was such a horrible day, I'm feeling tired so I wanna maybe skip some activities and focus on full-on gymming"* were being split into nonsense tasks. Gemini 4.0 redesigned both the AI prompt (filtering venting, detecting "lighter day" intents, and producing clean calendar titles) and the offline NLP fallback, verified by automated regression tests. |
+| **4. Slow Multi-Call Latency & Echoed Existing Events** | Sequential LLM calls took ~10s and occasionally echoed existing events back as new tasks (triggering false overlap warnings). Gemini 4.0 caught the bug through live API testing, added a defensive duplicate-event guard, consolidated reasoning into a faster single structured call, and hardened the app with thread-safe `RLock` storage, upload/path guards, and side-by-side overlap columns. |
+| **5. GitHub Push Protection Blocking `.env` Secret** | After `.env` was accidentally staged in an unpushed commit, GitHub rejected `git push`. Gemini 4.0 safely removed `.env` from Git tracking (`git rm --cached .env`) without deleting our local key, amended the commit cleanly, and added `.env.example`. |
 
 ---
 
@@ -113,13 +163,13 @@ Voice2Work/
 ├── storage.py               # Atomic JSON EventStore for multi-date events & wake/sleep settings
 ├── requirements.txt         # Python dependencies
 ├── .env.example             # Environment variable template (safe for Git)
+├── LICENSE                  # MIT License
 ├── static/
 │   ├── index.html           # Bento dashboard layout & modals
 │   ├── styles.css           # Warm Cream Light / Obsidian Dark theme & 3D AI Orb styling
 │   ├── app.js               # Interactive timeline, realism review modal & theme controller
 │   └── recorder.js          # MediaRecorder + Web Speech live preview module
-└── tests/
-    └── test_voice2work.py   # Pytest suite for persistence, realism math & NLP edge cases
+└── tests/                   # Pytest suite for persistence, realism math & offline NLP
 ```
 
 ---
@@ -143,7 +193,7 @@ Voice2Work/
 ## 🧪 Running Tests
 
 ```bash
-pytest -v tests/test_voice2work.py
+pytest -v
 ```
 
 ---
