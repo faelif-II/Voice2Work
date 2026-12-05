@@ -9,11 +9,14 @@ Stage 1: AI Speech-to-Text & Vocal Tone Analysis.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import mimetypes
 import os
 import tempfile
 from pathlib import Path
 from typing import Any
+
+GEMINI_AUDIO_TIMEOUT_SEC = float(os.environ.get("GEMINI_AUDIO_TIMEOUT_SEC", "12"))
 
 from pydantic import BaseModel, Field
 
@@ -196,17 +199,27 @@ def transcribe_audio(
     warning = None
 
     if gemini_api_key and gemini_api_key.strip() and not gemini_api_key.strip().startswith("your_"):
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(
+            transcribe_with_gemini_audio,
+            audio_bytes=audio_bytes,
+            api_key=gemini_api_key,
+            filename=filename,
+            content_type=content_type,
+        )
         try:
-            res = transcribe_with_gemini_audio(
-                audio_bytes=audio_bytes,
-                api_key=gemini_api_key,
-                filename=filename,
-                content_type=content_type,
-            )
+            res = future.result(timeout=GEMINI_AUDIO_TIMEOUT_SEC)
             res["warning"] = None
             return res
+        except FuturesTimeoutError:
+            future.cancel()
+            warning = (
+                f"Gemini Audio took longer than {int(GEMINI_AUDIO_TIMEOUT_SEC)}s; fell back to local faster-whisper."
+            )
         except Exception as exc:
             warning = f"Gemini Audio failed ({type(exc).__name__}: {str(exc)[:120]}); fell back to local faster-whisper."
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     res = transcribe_with_whisper(
         audio_bytes=audio_bytes,

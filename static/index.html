@@ -15,21 +15,23 @@
         <span class="brand-name">Voice2Work</span>
       </div>
 
-      <nav class="nav-pills" aria-label="Day navigation">
-        <button id="nav-today" class="nav-pill active" type="button">
-          Today <span id="count-today" class="pill-count">0</span>
-        </button>
-        <button id="nav-tomorrow" class="nav-pill" type="button">
-          Tomorrow <span id="count-tomorrow" class="pill-count">0</span>
-        </button>
+      <nav class="nav-pills" aria-label="Calendar view and date navigation">
+        <button id="nav-cal-day" class="nav-pill active" type="button" data-cal-view="day">Day</button>
+        <button id="nav-cal-week" class="nav-pill" type="button" data-cal-view="week">Week</button>
+        <button id="nav-cal-month" class="nav-pill" type="button" data-cal-view="month">Month</button>
         <div class="date-nav-inline">
-          <button id="prev-day-btn" class="date-arrow" type="button" title="Previous day">‹</button>
+          <button id="prev-day-btn" class="date-arrow" type="button" title="Previous">‹</button>
           <input id="date-picker" class="date-picker-input" type="date" aria-label="Choose date" />
-          <button id="next-day-btn" class="date-arrow" type="button" title="Next day">›</button>
+          <button id="next-day-btn" class="date-arrow" type="button" title="Next">›</button>
+          <button id="jump-today-btn" class="jump-today-btn" type="button" title="Jump to Today">Today</button>
         </div>
       </nav>
 
       <div class="topbar-right">
+        <div class="view-toggle" role="group" aria-label="Layout view mode">
+          <button id="view-web-btn" class="view-toggle-btn active" type="button" title="Desktop Web View">🖥️ Web</button>
+          <button id="view-phone-btn" class="view-toggle-btn" type="button" title="Mobile Phone Preview">📱 Phone</button>
+        </div>
         <span id="ai-status-chip" class="status-chip">
           <span class="dot"></span>
           <span id="ai-status-text">Checking AI…</span>
@@ -81,167 +83,179 @@
       </div>
     </section>
 
-    <!-- Bento Grid Workspace -->
-    <section class="bento-grid">
-      <!-- LEFT BENTO COLUMN: Capacity Gauge + Wake/Sleep + Visual Hourly Calendar -->
-      <div class="bento-col">
-        <div class="bento-subgrid">
-          <!-- Widget A: Radial Day Capacity Gauge -->
-          <article class="bento-card gauge-card">
-            <div class="bento-card-header">
-              <div>
-                <h2 class="bento-card-title">Day Capacity</h2>
-                <div class="bento-card-sub">Live load inside your awake hours</div>
-              </div>
-              <span id="capacity-badge" class="engine-badge">Balanced</span>
-            </div>
-
-            <div class="gauge-center">
-              <svg class="gauge-svg" viewBox="0 0 180 180" aria-hidden="true">
-                <circle class="gauge-ticks" cx="90" cy="90" r="72"></circle>
-                <circle
-                  id="gauge-arc"
-                  class="gauge-progress"
-                  cx="90"
-                  cy="90"
-                  r="72"
-                  stroke-dasharray="452.39"
-                  stroke-dashoffset="452.39"
-                ></circle>
-              </svg>
-              <div class="gauge-readout">
-                <strong id="gauge-pct">0%</strong>
-                <span id="gauge-sub">Booked today</span>
-              </div>
-            </div>
-
-            <div class="gauge-footer">
-              <span>Awake Window: <strong id="gauge-window">14h</strong></span>
-              <span>Free Slots: <strong id="gauge-slots">0</strong></span>
-            </div>
-          </article>
-
-          <!-- Widget B: Wake-Up & Sleep Schedule + Quick Manual Add -->
-          <article class="bento-card">
-            <div class="bento-card-header">
-              <div>
-                <h2 class="bento-card-title">Wake &amp; Sleep Hours</h2>
-                <div class="bento-card-sub">AI never schedules outside your rest hours</div>
-              </div>
-            </div>
-
-            <div class="wake-sleep-grid">
-              <div class="time-tile">
-                <label for="quick-wake-time">🌅 Wake Up</label>
-                <input id="quick-wake-time" type="time" value="08:00" />
-              </div>
-              <div class="time-tile">
-                <label for="quick-sleep-time">🌙 Sleep Time</label>
-                <input id="quick-sleep-time" type="time" value="22:00" />
-              </div>
-            </div>
-
-            <div class="buffer-row">
-              <span>☕ Break buffer between tasks</span>
-              <select id="quick-buffer-select" aria-label="Break buffer minutes">
-                <option value="0">0 min</option>
-                <option value="5">5 min</option>
-                <option value="10" selected>10 min</option>
-                <option value="15">15 min</option>
-                <option value="20">20 min</option>
-                <option value="30">30 min</option>
-              </select>
-            </div>
-
-            <div class="wake-actions">
-              <button id="open-manual-btn" class="btn btn-dark" type="button" style="flex:1;">
-                ➕ Add Manual Event
-              </button>
-              <button id="reset-demo-btn" class="btn btn-sm" type="button" title="Reset this day to sample demo events">
-                ↺ Demo
-              </button>
-              <button id="clear-day-btn" class="btn btn-ghost btn-sm" type="button" title="Clear all events for this day">
-                🗑
-              </button>
-            </div>
-          </article>
+    <!-- PRIMARY FOCUS STAGE: Voice Prompter + Visual Hourly Calendar Front & Center -->
+    <section class="primary-stage">
+      <!-- Visual Hourly Day Timeline (Centerpiece Left) -->
+      <article class="bento-card timeline-card spotlight-card" data-phone-tab="calendar">
+        <div class="bento-card-header">
+          <div>
+            <h2 id="timeline-heading" class="bento-card-title">📅 Today's Schedule</h2>
+            <div class="bento-card-sub">Click any block to edit, reschedule, move to Tomorrow, or delete</div>
+          </div>
+          <div class="timeline-toolbar">
+            <button id="timeline-add-btn" class="btn btn-sm btn-accent" type="button">+ New Block</button>
+          </div>
         </div>
 
-        <!-- Visual Hourly Day Timeline -->
-        <article class="bento-card timeline-card">
-          <div class="bento-card-header">
-            <div>
-              <h2 id="timeline-heading" class="bento-card-title">📅 Today's Schedule</h2>
-              <div class="bento-card-sub">Click any block to edit, reschedule, move to Tomorrow, or delete</div>
-            </div>
-            <div class="timeline-toolbar">
-              <button id="timeline-add-btn" class="btn btn-sm btn-accent" type="button">+ New Block</button>
-            </div>
+        <div class="timeline-scroll" id="timeline-scroll">
+          <div class="timeline-grid" id="timeline-grid"></div>
+        </div>
+        <div class="week-view-grid hidden" id="week-view-grid"></div>
+        <div class="month-view-wrap hidden" id="month-view-wrap">
+          <div class="month-weekdays">
+            <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
           </div>
+          <div class="month-view-grid" id="month-view-grid"></div>
+        </div>
+      </article>
 
-          <div class="timeline-scroll" id="timeline-scroll">
-            <div class="timeline-grid" id="timeline-grid"></div>
+      <!-- 3D Glowing AI Voice Orb & Prompter (Centerpiece Right) -->
+      <article class="bento-card orb-card spotlight-card" data-phone-tab="voice">
+        <button id="orb-mic-btn" class="orb-button" type="button" aria-label="Tap to speak your day plan">
+          <div class="orb-sphere">
+            <span id="orb-icon">🎙️</span>
           </div>
-        </article>
-      </div>
+        </button>
 
-      <!-- RIGHT BENTO COLUMN: 3D Glowing AI Voice Orb + Obsidian Checklist -->
-      <div class="bento-col">
-        <!-- Card 1: 3D Glowing AI Voice Orb Assistant -->
-        <article class="bento-card orb-card">
-          <button id="orb-mic-btn" class="orb-button" type="button" aria-label="Tap to speak your day plan">
-            <div class="orb-sphere">
-              <span id="orb-icon">🎙️</span>
-            </div>
+        <h2 id="orb-heading" class="orb-heading">What's your plan for Today?</h2>
+        <p id="orb-status" class="orb-status">
+          Tap the orb to speak — Gemini transcribes your voice, senses energy &amp; checks realism.
+        </p>
+
+        <!-- Engine Mode Switcher: Gemini Flash API vs Fast Offline Logic -->
+        <div class="engine-toggle" role="group" aria-label="AI Engine Mode">
+          <button type="button" class="engine-toggle-btn active" id="mode-gemini-btn" data-mode="gemini">
+            ✨ Gemini Flash
           </button>
+          <button type="button" class="engine-toggle-btn" id="mode-offline-btn" data-mode="offline">
+            ⚡ Offline Logic
+          </button>
+        </div>
 
-          <h2 id="orb-heading" class="orb-heading">What's your plan for Today?</h2>
-          <p id="orb-status" class="orb-status">
-            Tap the orb to speak — Gemini transcribes your voice, senses energy &amp; checks realism.
-          </p>
+        <div class="quick-prompts">
+          <button type="button" class="prompt-chip" id="demo-tired-btn">😴 Tired Student</button>
+          <button type="button" class="prompt-chip" id="demo-realistic-btn">✅ Realistic Plan</button>
+          <button type="button" class="prompt-chip" id="demo-overbooked-btn">🔥 Overbooked Test</button>
+        </div>
 
-          <div class="quick-prompts">
-            <button type="button" class="prompt-chip" id="demo-tired-btn">😴 Tired Student</button>
-            <button type="button" class="prompt-chip" id="demo-realistic-btn">✅ Realistic Plan</button>
-            <button type="button" class="prompt-chip" id="demo-overbooked-btn">🔥 Overbooked Test</button>
-          </div>
+        <div class="prompt-composer">
+          <textarea
+            id="transcript-input"
+            placeholder="Speak or type naturally... e.g. 'I need to finish math & physics homework, email Prof Tan, and hit the gym for 1 hour before dinner'"
+          ></textarea>
 
-          <div class="prompt-composer">
-            <textarea
-              id="transcript-input"
-              placeholder="Speak or type naturally... e.g. 'I need to finish math & physics homework, email Prof Tan, and hit the gym for 1 hour before dinner'"
-            ></textarea>
-
-            <div class="composer-footer">
-              <div class="composer-tools">
-                <input id="audio-file-input" class="hidden" type="file" accept="audio/*" />
-                <button id="upload-audio-btn" class="tool-pill" type="button" title="Upload pre-recorded voice memo">
-                  📁 Audio
-                </button>
-                <button id="composer-mic-btn" class="tool-pill" type="button">
-                  🎤 Record
-                </button>
-              </div>
-              <button id="generate-plan-btn" class="btn btn-dark btn-sm" type="button">
-                ✨ Plan &amp; Check Realism
+          <div class="composer-footer">
+            <div class="composer-tools">
+              <input id="audio-file-input" class="hidden" type="file" accept="audio/*" />
+              <button id="upload-audio-btn" class="tool-pill" type="button" title="Upload pre-recorded voice memo">
+                📁 Audio
+              </button>
+              <button id="composer-mic-btn" class="tool-pill" type="button">
+                🎤 Record
               </button>
             </div>
+            <button id="generate-plan-btn" class="btn btn-dark btn-sm" type="button">
+              ✨ Plan &amp; Check Realism
+            </button>
           </div>
-        </article>
+        </div>
+      </article>
+    </section>
 
-        <!-- Card 2: Signature Obsidian Active Checklist Card -->
-        <article class="obsidian-card">
-          <div class="obsidian-header">
-            <h3>Day Checklist</h3>
-            <span id="checklist-counter" class="obsidian-counter">0/0</span>
+    <!-- SECONDARY INSIGHTS ROW: Capacity Gauge + Wake/Sleep + Day Checklist -->
+    <section class="secondary-row" data-phone-tab="stats">
+      <!-- Widget A: Radial Day Capacity Gauge -->
+      <article class="bento-card gauge-card">
+        <div class="bento-card-header">
+          <div>
+            <h2 class="bento-card-title">Day Capacity</h2>
+            <div class="bento-card-sub">Live load inside your awake hours</div>
           </div>
-          <div id="checklist-items" class="checklist-items">
-            <div style="font-size:13px; color:var(--obsidian-muted); padding:10px 0;">
-              No tasks scheduled yet.
-            </div>
+          <span id="capacity-badge" class="engine-badge">Balanced</span>
+        </div>
+
+        <div class="gauge-center">
+          <svg class="gauge-svg" viewBox="0 0 180 180" aria-hidden="true">
+            <circle class="gauge-ticks" cx="90" cy="90" r="72"></circle>
+            <circle
+              id="gauge-arc"
+              class="gauge-progress"
+              cx="90"
+              cy="90"
+              r="72"
+              stroke-dasharray="452.39"
+              stroke-dashoffset="452.39"
+            ></circle>
+          </svg>
+          <div class="gauge-readout">
+            <strong id="gauge-pct">0%</strong>
+            <span id="gauge-sub">Booked today</span>
           </div>
-        </article>
-      </div>
+        </div>
+
+        <div class="gauge-footer">
+          <span>Awake Window: <strong id="gauge-window">14h</strong></span>
+          <span>Free Slots: <strong id="gauge-slots">0</strong></span>
+        </div>
+      </article>
+
+      <!-- Widget B: Wake-Up & Sleep Schedule + Quick Manual Add -->
+      <article class="bento-card">
+        <div class="bento-card-header">
+          <div>
+            <h2 class="bento-card-title">Wake &amp; Sleep Hours</h2>
+            <div class="bento-card-sub">AI never schedules outside your rest hours</div>
+          </div>
+        </div>
+
+        <div class="wake-sleep-grid">
+          <div class="time-tile">
+            <label for="quick-wake-time">🌅 Wake Up</label>
+            <input id="quick-wake-time" type="time" value="08:00" />
+          </div>
+          <div class="time-tile">
+            <label for="quick-sleep-time">🌙 Sleep Time</label>
+            <input id="quick-sleep-time" type="time" value="22:00" />
+          </div>
+        </div>
+
+        <div class="buffer-row">
+          <span>☕ Break buffer between tasks</span>
+          <select id="quick-buffer-select" aria-label="Break buffer minutes">
+            <option value="0">0 min</option>
+            <option value="5">5 min</option>
+            <option value="10" selected>10 min</option>
+            <option value="15">15 min</option>
+            <option value="20">20 min</option>
+            <option value="30">30 min</option>
+          </select>
+        </div>
+
+        <div class="wake-actions">
+          <button id="open-manual-btn" class="btn btn-dark" type="button" style="flex:1;">
+            ➕ Add Manual Event
+          </button>
+          <button id="reset-demo-btn" class="btn btn-sm" type="button" title="Reset this day to sample demo events">
+            ↺ Demo
+          </button>
+          <button id="clear-day-btn" class="btn btn-ghost btn-sm" type="button" title="Clear all events for this day">
+            🗑
+          </button>
+        </div>
+      </article>
+
+      <!-- Widget C: Signature Obsidian Active Checklist Card -->
+      <article class="obsidian-card">
+        <div class="obsidian-header">
+          <h3>Day Checklist</h3>
+          <span id="checklist-counter" class="obsidian-counter">0/0</span>
+        </div>
+        <div id="checklist-items" class="checklist-items">
+          <div style="font-size:13px; color:var(--obsidian-muted); padding:10px 0;">
+            No tasks scheduled yet.
+          </div>
+        </div>
+      </article>
     </section>
   </main>
 
@@ -304,6 +318,14 @@
       </div>
 
       <!-- Proposed Schedule Editor -->
+      <div id="cancel-events-panel" class="cancel-events-panel hidden">
+        <div class="cancel-events-head">
+          <strong>🧹 Timetable Adjustments — Cancel Existing Events (<span id="cancel-events-count">0</span>)</strong>
+          <small style="color:var(--text-muted);">Uncheck any event you still want to keep</small>
+        </div>
+        <div id="cancel-events-list" class="cancel-events-list"></div>
+      </div>
+
       <div class="review-toolbar">
         <strong style="font-size:14px;">Proposed Schedule (<span id="review-date-label"></span>)</strong>
         <button id="autofit-btn" class="btn btn-sm btn-accent" type="button">
@@ -447,6 +469,40 @@
       </form>
     </div>
   </div>
+
+  <!-- Processing / Progress Overlay -->
+  <div id="processing-overlay" class="processing-overlay hidden" role="status" aria-live="polite">
+    <div class="processing-card">
+      <div class="processing-spinner"></div>
+      <h3 id="processing-title">Processing your voice plan…</h3>
+      <p id="processing-stage" class="processing-stage">Analyzing intent & checking your timetable…</p>
+      <div class="progress-track">
+        <div id="processing-bar" class="progress-bar" style="width: 12%;"></div>
+      </div>
+      <div class="processing-meta">
+        <span id="processing-timer">0s elapsed</span>
+        <button id="processing-offline-btn" class="btn btn-sm btn-ghost hidden" type="button">
+          ⚡ Switch to Fast Offline Mode
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation Bar (shown in Phone View) -->
+  <nav id="phone-bottom-nav" class="phone-bottom-nav hidden" aria-label="Phone navigation">
+    <button type="button" class="phone-tab-btn active" data-tab="voice">
+      <span>🎙️</span>
+      <small>Prompter</small>
+    </button>
+    <button type="button" class="phone-tab-btn" data-tab="calendar">
+      <span>📅</span>
+      <small>Calendar</small>
+    </button>
+    <button type="button" class="phone-tab-btn" data-tab="stats">
+      <span>📊</span>
+      <small>Stats &amp; List</small>
+    </button>
+  </nav>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

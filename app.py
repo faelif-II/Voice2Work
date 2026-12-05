@@ -89,6 +89,7 @@ class PlanGenerateRequest(BaseModel):
     gemini_api_key: str | None = None
     vocal_tone: dict[str, Any] | None = None
     plan_from_override: str | None = None
+    force_offline: bool = False
 
 
 class PlanValidateRequest(BaseModel):
@@ -96,12 +97,14 @@ class PlanValidateRequest(BaseModel):
     tasks: list[dict[str, Any]]
     mood_analysis: dict[str, Any] | None = None
     plan_from_override: str | None = None
+    cancel_event_ids: list[str] = []
 
 
 class PlanCommitRequest(BaseModel):
     target_date: str | None = None
     tasks: list[dict[str, Any]] = []
     deferred_tomorrow: list[dict[str, Any]] = []
+    cancel_event_ids: list[str] = []
     force: bool = False
     plan_from_override: str | None = None
 
@@ -203,6 +206,36 @@ async def list_events(
     }
 
 
+@app.get("/api/events/range")
+async def list_events_range(
+    start: str = Query(..., description="Start date YYYY-MM-DD"),
+    end: str = Query(..., description="End date YYYY-MM-DD"),
+):
+    try:
+        start_iso = validate_iso_date(start)
+        end_iso = validate_iso_date(end)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid start/end date format, expected YYYY-MM-DD")
+
+    d_start = date.fromisoformat(start_iso)
+    d_end = date.fromisoformat(end_iso)
+    if d_end < d_start or (d_end - d_start).days > 45:
+        raise HTTPException(status_code=400, detail="Date range must be 0 to 45 days.")
+
+    events_by_date: dict[str, list[dict[str, Any]]] = {}
+    cur = d_start
+    while cur <= d_end:
+        iso = cur.isoformat()
+        events_by_date[iso] = store.list_events(iso)
+        cur += timedelta(days=1)
+
+    return {
+        "start": start_iso,
+        "end": end_iso,
+        "events_by_date": events_by_date,
+    }
+
+
 @app.post("/api/events", status_code=201)
 async def create_event(payload: EventCreate):
     raw_date = payload.date or date.today().isoformat()
@@ -296,6 +329,7 @@ async def api_generate_plan(req: PlanGenerateRequest):
             vocal_tone_override=req.vocal_tone,
             now=datetime.now(),
             plan_from_override=req.plan_from_override,
+            force_offline=req.force_offline,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -310,7 +344,8 @@ async def api_validate_plan(req: PlanValidateRequest):
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
     settings = store.get_settings()
-    existing = store.list_events(iso_date)
+    cancel_set = set(req.cancel_event_ids or [])
+    existing = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     result = validate_plan(
         proposed_items=req.tasks,
         existing_events=existing,
@@ -333,7 +368,8 @@ async def api_autofit_plan(req: PlanValidateRequest):
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
     settings = store.get_settings()
-    existing = store.list_events(iso_date)
+    cancel_set = set(req.cancel_event_ids or [])
+    existing = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     packed = auto_fit_tasks(
         tasks=req.tasks,
         existing_events=existing,
@@ -365,13 +401,15 @@ async def api_commit_plan(req: PlanCommitRequest):
         raise HTTPException(status_code=400, detail="Invalid target_date format")
 
     settings = store.get_settings()
-    existing = store.list_events(iso_date)
+    cancel_set = set(req.cancel_event_ids or [])
+    existing_after_cancel = [e for e in store.list_events(iso_date) if e["id"] not in cancel_set]
     added_main: list[dict[str, Any]] = []
 
+    check = None
     if req.tasks:
         check = validate_plan(
             proposed_items=req.tasks,
-            existing_events=existing,
+            existing_events=existing_after_cancel,
             target_date_str=iso_date,
             settings=settings,
             now=datetime.now(),
@@ -382,6 +420,13 @@ async def api_commit_plan(req: PlanCommitRequest):
                 status_code=400,
                 detail="Plan still has conflicts or exceeds your wake-to-sleep window. Rearrange or click Auto-Fit first.",
             )
+
+    cancelled_count = 0
+    for ev_id in cancel_set:
+        if store.delete_event(iso_date, ev_id):
+            cancelled_count += 1
+
+    if check is not None:
         added_main = store.add_events_bulk(iso_date, check["tasks"])
 
     added_tomorrow: list[dict[str, Any]] = []
@@ -399,6 +444,7 @@ async def api_commit_plan(req: PlanCommitRequest):
 
     return {
         "committed_date": iso_date,
+        "cancelled_count": cancelled_count,
         "added_count": len(added_main),
         "added_events": added_main,
         "deferred_date": tomorrow_iso,
@@ -418,8 +464,9 @@ async def transcribe_endpoint(
     auto_plan: bool = Form(default=True),
     target_date: str | None = Form(default=None),
     plan_from_override: str | None = Form(default=None),
+    force_offline: bool = Form(default=False),
 ):
-    resolved_key = _resolve_gemini_key(gemini_api_key)
+    resolved_key = None if force_offline else _resolve_gemini_key(gemini_api_key)
     raw_date = target_date or date.today().isoformat()
     try:
         iso_date = validate_iso_date(raw_date)
@@ -458,6 +505,7 @@ async def transcribe_endpoint(
             vocal_tone_override=result.get("vocal_tone"),
             now=datetime.now(),
             plan_from_override=plan_from_override,
+            force_offline=force_offline,
         )
 
     return result
@@ -475,3 +523,8 @@ async def save_transcript(payload: TranscriptPayload):
 
 
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)

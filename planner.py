@@ -20,12 +20,16 @@ When Offline (no API key or Wi-Fi drops):
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import difflib
 import json
 import os
 import re
 import uuid
 from datetime import date, datetime
 from typing import Any
+
+GEMINI_PIPELINE_TIMEOUT_SEC = float(os.environ.get("GEMINI_TIMEOUT_SEC", "12"))
 
 from pydantic import BaseModel, Field
 
@@ -484,24 +488,45 @@ def auto_fit_tasks(
         norm = _normalize_proposed_item(item)
         dur = max(15, int(item.get("duration_minutes") or norm["duration_minutes"]))
         deadline_min = parse_time_to_minutes(norm["deadline"]) if norm.get("deadline") else None
+        pref_window = item.get("preferred_window")
         fit_found = False
 
-        for idx, (s, e) in enumerate(slots):
-            effective_end = min(e, deadline_min) if deadline_min else e
-            if effective_end - s >= dur:
-                start_m = s
-                end_m = s + dur
-                norm["start_time"] = minutes_to_time(start_m)
-                norm["end_time"] = minutes_to_time(end_m)
-                norm["duration_minutes"] = dur
+        # Pass 1: Respect preferred time-of-day window (e.g. "in the evening" >= 18:00)
+        if pref_window and len(pref_window) == 2:
+            win_s, win_e = int(pref_window[0]), int(pref_window[1])
+            for idx, (s, e) in enumerate(slots):
+                eff_start = max(s, win_s)
+                eff_end = min(e, win_e)
+                if deadline_min:
+                    eff_end = min(eff_end, deadline_min)
+                if eff_end - eff_start >= dur:
+                    start_m = eff_start
+                    end_m = start_m + dur
+                    norm["start_time"] = minutes_to_time(start_m)
+                    norm["end_time"] = minutes_to_time(end_m)
+                    norm["duration_minutes"] = dur
+                    reserve_interval(start_m, min(e, end_m + buffer_min))
+                    fit_found = True
+                    break
 
-                next_s = min(e, end_m + buffer_min)
-                if next_s < e:
-                    slots[idx] = (next_s, e)
-                else:
-                    slots.pop(idx)
-                fit_found = True
-                break
+        # Pass 2: Earliest available slot respecting deadline
+        if not fit_found:
+            for idx, (s, e) in enumerate(slots):
+                effective_end = min(e, deadline_min) if deadline_min else e
+                if effective_end - s >= dur:
+                    start_m = s
+                    end_m = s + dur
+                    norm["start_time"] = minutes_to_time(start_m)
+                    norm["end_time"] = minutes_to_time(end_m)
+                    norm["duration_minutes"] = dur
+
+                    next_s = min(e, end_m + buffer_min)
+                    if next_s < e:
+                        slots[idx] = (next_s, e)
+                    else:
+                        slots.pop(idx)
+                    fit_found = True
+                    break
 
         if not fit_found:
             start_m = min(23 * 60 + 40, overflow_cursor)
@@ -518,12 +543,169 @@ def auto_fit_tasks(
 
 
 # ---------------------------------------------------------------------------
+# Incomprehensible Word / STT Mishearing Recovery & Gibberish Handler
+# ---------------------------------------------------------------------------
+STT_PHRASE_CORRECTIONS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(?:go|going|wanna|want\s+to)\s+dreaming\b", re.I), "go gymming"),
+    (re.compile(r"\b(?:go|going)\s+(?:to\s+)?(?:jimmy|jimming|jim)\b", re.I), "go gymming"),
+    (re.compile(r"\bhome\s+work\b", re.I), "homework"),
+    (re.compile(r"\bwork\s+out\b", re.I), "workout"),
+    (re.compile(r"\bhalf\s+an\s+hour\b", re.I), "30 minutes"),
+    (re.compile(r"\ba\s+quarter\s+hour\b", re.I), "15 minutes"),
+    (re.compile(r"\ban\s+hour\s+and\s+a\s+half\b", re.I), "1.5 hours"),
+    (re.compile(r"\ba\s+couple\s+(?:of\s+)?hours\b", re.I), "2 hours"),
+    (re.compile(r"\ban\s+hour\b", re.I), "1 hour"),
+    (re.compile(r"\b(?:one|1)\s+and\s+a\s+half\s+hours?\b", re.I), "1.5 hours"),
+    (re.compile(r"\btwo\s+hours?\b", re.I), "2 hours"),
+    (re.compile(r"\bthree\s+hours?\b", re.I), "3 hours"),
+    (re.compile(r"\bfour\s+hours?\b", re.I), "4 hours"),
+    (re.compile(r"\bthirty\s+minutes?\b", re.I), "30 minutes"),
+    (re.compile(r"\bforty[\s-]?five\s+minutes?\b", re.I), "45 minutes"),
+    (re.compile(r"\btwenty\s+minutes?\b", re.I), "20 minutes"),
+    (re.compile(r"\bfifteen\s+minutes?\b", re.I), "15 minutes"),
+]
+
+DOMAIN_VOCABULARY: tuple[str, ...] = (
+    "homework", "assignment", "assignments", "calculus", "physics", "biology",
+    "chemistry", "history", "algebra", "essay", "revision", "revise", "study",
+    "studying", "lecture", "tutorial", "exam", "quiz", "notes", "reading",
+    "gymming", "workout", "exercise", "running", "jogging", "swimming",
+    "basketball", "badminton", "cycling", "stretching", "cardio", "meditate",
+    "groceries", "shopping", "laundry", "cleaning", "cooking", "dentist",
+    "doctor", "errand", "errands", "pharmacy", "haircut", "bank",
+    "hackathon", "presentation", "slides", "project", "report", "backend",
+    "frontend", "coding", "debugging", "design", "develop", "interview",
+    "meeting", "standup", "email", "reply", "message", "video", "editing",
+    "breakfast", "lunch", "dinner", "coffee", "relaxing", "chilling",
+    "tomorrow", "evening", "afternoon", "morning", "tonight", "schedule",
+    "cancel", "before", "finish", "submit", "prepare", "practice",
+)
+
+COMMON_SAFE_WORDS: set[str] = {
+    "about", "actually", "after", "again", "already", "also", "always", "around",
+    "back", "basically", "because", "been", "being", "better", "book", "break",
+    "bring", "build", "busy", "call", "came", "cant", "chapter", "check", "class",
+    "classes", "clean", "clear", "code", "come", "could", "cram", "damn", "date",
+    "dead", "definitely", "desk", "didnt", "done", "dont", "down", "drained",
+    "drop", "early", "easy", "edit", "else", "energy", "enough", "even", "event",
+    "events", "ever", "every", "everything", "exam", "exhausted", "feel", "feeling",
+    "felt", "film", "find", "fine", "first", "five", "focus", "focused", "forgot",
+    "four", "free", "fresh", "fried", "friend", "friends", "from", "full", "game",
+    "gaming", "gave", "give", "going", "gonna", "good", "gotta", "grab", "great",
+    "group", "half", "hang", "hard", "hardest", "hate", "have", "head", "help",
+    "here", "high", "home", "honestly", "hope", "horrible", "hour", "hours",
+    "house", "hyped", "idea", "into", "item", "just", "keep", "kill", "kind",
+    "knock", "know", "last", "late", "later", "least", "leave", "left", "less",
+    "life", "lift", "light", "lighten", "like", "linear", "list", "literally",
+    "little", "long", "look", "made", "make", "math", "maybe", "meal", "meet",
+    "mind", "mine", "mins", "minute", "minutes", "miss", "mode", "more", "most",
+    "motivated", "move", "movie", "much", "must", "myself", "need", "never",
+    "next", "nice", "night", "nine", "none", "noon", "nothing", "okay", "once",
+    "only", "open", "other", "over", "overwhelmed", "pack", "panic", "paper",
+    "part", "pass", "past", "people", "pick", "pitch", "plan", "planning", "play",
+    "please", "post", "prep", "pretty", "probably", "prof", "pumped", "push",
+    "quick", "quite", "read", "ready", "really", "relax", "remind", "remove",
+    "rest", "right", "room", "rough", "rush", "said", "same", "sarah", "save",
+    "school", "send", "session", "seven", "shoot", "shop", "short", "should",
+    "show", "sigh", "skip", "sleep", "sleepy", "slow", "small", "some", "someone",
+    "something", "soon", "sort", "start", "still", "stop", "stressed", "stuff",
+    "super", "sure", "swim", "sync", "take", "talk", "task", "tasks", "team",
+    "tell", "test", "text", "than", "that", "their", "them", "then", "there",
+    "these", "they", "thing", "things", "think", "thinking", "this", "three",
+    "time", "tired", "tiring", "today", "told", "took", "totally", "train",
+    "trimmed", "turn", "under", "until", "very", "wait", "wake", "walk", "wanna",
+    "want", "wash", "watch", "water", "week", "well", "went", "were", "what",
+    "when", "where", "which", "while", "whole", "will", "with", "wont", "work",
+    "working", "worn", "would", "write", "writing", "yeah", "yesterday", "yoga",
+    "your", "yourself", "zoom", "alex", "john", "mike", "lisa", "dave", "chen",
+    "priya", "kevin", "emma", "ryan", "noah", "maya", "prof", "mom", "dad",
+}
+
+
+def _recover_incomprehensible_words(text: str) -> tuple[str, list[str]]:
+    """
+    Fix common STT mishearings and garbled/misspelled planning words by mapping
+    unknown tokens to the most likely accurate domain word in context.
+    Returns (corrected_text, list_of_correction_notes).
+    """
+    corrected = text
+    notes: list[str] = []
+
+    for pat, repl in STT_PHRASE_CORRECTIONS:
+        if pat.search(corrected):
+            before = corrected
+            corrected = pat.sub(repl, corrected)
+            if corrected != before:
+                notes.append(f"interpreted phrase -> '{repl}'")
+
+    # Token-level fuzzy recovery for garbled words (length >= 4, alphabetic)
+    vocab_set = set(DOMAIN_VOCABULARY) | COMMON_SAFE_WORDS
+
+    def _fix_token(match: re.Match) -> str:
+        word = match.group(0)
+        low = word.lower()
+        if len(low) < 4 or low in vocab_set:
+            return word
+        # Preserve proper names (capitalized mid-sentence, e.g. "Prof Tan" or "Sarah")
+        if word[0].isupper() and match.start() > 0 and corrected[match.start() - 1] == " ":
+            return word
+        # Check fuzzy match against domain vocabulary
+        matches = difflib.get_close_matches(low, DOMAIN_VOCABULARY, n=1, cutoff=0.72)
+        if matches:
+            best = matches[0]
+            notes.append(f"'{word}' -> '{best}'")
+            return best.capitalize() if word[0].isupper() else best
+        return word
+
+    corrected = re.sub(r"\b[A-Za-z]{4,}\b", _fix_token, corrected)
+    return corrected, notes
+
+
+def _is_incomprehensible_gibberish(text: str) -> bool:
+    """Detect pure keyboard-smash / unintelligible noise with no recognizable words."""
+    tokens = re.findall(r"[A-Za-z]+", text.lower())
+    if not tokens:
+        return True
+    known = set(DOMAIN_VOCABULARY) | COMMON_SAFE_WORDS | {
+        "i", "a", "to", "do", "go", "my", "me", "in", "on", "at", "by", "or",
+        "so", "if", "is", "it", "be", "we", "he", "no", "up", "of", "for",
+        "and", "but", "the", "not", "all", "can", "get", "got", "run", "gym",
+        "nap", "lab", "eat", "buy", "fix", "day", "now", "new", "one", "two",
+        "six", "ten", "am", "pm", "ta", "ui", "ai", "cs", "hw", "kms", "kys",
+    }
+    recognized = sum(1 for t in tokens if t in known)
+    if recognized == 0:
+        return True
+    # Also flag if > 70% of long tokens look like consonant-heavy keyboard smashes
+    long_tokens = [t for t in tokens if len(t) >= 5]
+    if long_tokens:
+        smash = sum(1 for t in long_tokens if not re.search(r"[aeiouy]", t) or re.search(r"(.)\1\1\1", t))
+        if smash / len(long_tokens) >= 0.7 and recognized < 2:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Upgraded Offline Semantic NLP & Intent Engine (Never creates garbage tasks!)
 # ---------------------------------------------------------------------------
+DISTRESS_PATTERNS = [
+    re.compile(r"\b(?:kms|kys|kill\s+myself|want\s+to\s+die|wanna\s+die|self[\s-]?harm|suicid(?:e|al)|hurt\s+myself)\b", re.I),
+]
+
+NEGATED_TASK_PATTERNS = [
+    re.compile(
+        r"\b(?:don'?t|do\s+not|didn'?t|won'?t|no\s+longer|not\s+going\s+to|not\s+gonna)\s+"
+        r"(?:need\s+to|have\s+to|want\s+to|wanna|gotta|go|do|bother)\b",
+        re.I,
+    ),
+    re.compile(r"^\s*(?:skip|cancel|drop|remove|delete|never\s*mind)\b", re.I),
+]
+
 TIRED_KEYWORDS = [
     "tiring", "tired", "exhausted", "drain", "drained", "fried", "sleepy",
     "burnout", "burned out", "burnt out", "worn out", "no energy", "low energy",
     "fatigue", "ugh", "sigh", "rough day", "long day", "horrible day", "bad day",
+    "dead tired",
 ]
 STRESSED_KEYWORDS = [
     "stressed", "overwhelmed", "panic", "panicking", "rush", "rushing",
@@ -547,16 +729,17 @@ NON_TASK_COMMENTARY_PATTERNS = [
     r"^\s*i\s+(?:am|'m|was)\s+(?:feeling\s+)?(?:so\s+|quite\s+|really\s+|super\s+|very\s+)?(?:tired|exhausted|drained|stressed|overwhelmed|pumped|happy|sad|bored|burnt\s+out)\b",
     r"^\s*(?:damn|ugh|man|bro|honestly|basically|wait|um+|uh+)\s*$",
     r"^\s*i\s+(?:don'?t|do\s+not)\s+(?:want|wanna|feel\s+like)\b",
+    r"^\s*(?:oh\s+no|oh\s+shoot|ugh|damn)\s+(?:my\s+)?(?:exam|quiz|test|deadline)\b",
 ]
 
 # Genuine actionable verbs & nouns required for a clause to become a real task
 ACTIONABLE_PATTERNS = re.compile(
     r"\b("
-    r"gym|gymming|gyming|workout|work\s*out|exercise|run|running|jog|yoga|swim|walk|lift|train|cardio|"
-    r"study|studying|revise|revision|homework|assignment|essay|exam|quiz|read|reading|lecture|notes|math|physics|calculus|biology|chemistry|"
-    r"code|coding|program|build|design|develop|debug|bug|backend|frontend|hackathon|slides|presentation|pitch|report|project|write|writing|edit|editing|shoot|film|video|"
+    r"gym|gymming|gyming|workout|work\s*out|exercise|run|running|jog|jogging|yoga|swim|swimming|walk|lift|train|cardio|basketball|badminton|cycling|stretching|"
+    r"study|studying|revise|revision|homework|assignment|assignments|essay|exam|quiz|read|reading|lecture|tutorial|notes|math|physics|calculus|biology|chemistry|history|algebra|practice|prepare|"
+    r"code|coding|program|build|design|develop|debug|debugging|bug|backend|frontend|hackathon|slides|presentation|pitch|report|project|write|writing|edit|editing|shoot|film|video|"
     r"email|reply|text|call|meet|meeting|sync|standup|interview|zoom|chat|"
-    r"buy|shop|shopping|groceries|grocery|clean|cleaning|laundry|cook|cooking|meal\s*prep|errand|bank|dentist|doctor|"
+    r"buy|shop|shopping|groceries|grocery|clean|cleaning|laundry|cook|cooking|meal\s*prep|errand|errands|bank|dentist|doctor|pharmacy|haircut|"
     r"lunch|dinner|breakfast|coffee|nap|rest|relax|relaxing|chill|chilling|fun\s+day|have\s+fun|hang\s*out|play|game|gaming|movie|watch|meditate|sleep"
     r")\b",
     re.IGNORECASE,
@@ -565,6 +748,14 @@ ACTIONABLE_PATTERNS = re.compile(
 
 def analyze_mood_local(text: str) -> dict[str, Any]:
     lower = text.lower()
+    if any(pat.search(text) for pat in DISTRESS_PATTERNS):
+        return {
+            "mood": "distressed",
+            "energy_level": "low",
+            "cues": ["high distress expression"],
+            "strategy": "High distress detected — keeping schedule light and skipping harmful/venting phrases.",
+        }
+
     tired_hits = [w for w in TIRED_KEYWORDS if w in lower]
     stressed_hits = [w for w in STRESSED_KEYWORDS if w in lower]
     energetic_hits = [w for w in ENERGETIC_KEYWORDS if w in lower]
@@ -636,10 +827,10 @@ def _parse_clock_time(hour_str: str, minute_str: str | None, ampm: str | None) -
 
 
 def _strip_conversational_fillers(text: str) -> str:
-    """Clean spoken filler words like 'so like', 'um', 'maybe', 'man', 'just'."""
+    """Clean spoken filler words like 'so like', 'um', 'maybe', 'man', 'yeah definitely'."""
     cleaned = re.sub(r"\b(?:um+|uh+|erm+|hmm+|you\s+know|i\s+mean|sort\s+of|kind\s+of)\b", " ", text, flags=re.I)
     cleaned = re.sub(r"\b(?:so\s+right\s+like|so\s+like|like\s+maybe\s+like|like\s+just|just\s+like)\b", " ", cleaned, flags=re.I)
-    cleaned = re.sub(r"\b(?:like|man|bro|literally|basically|honestly|probably|maybe)\b", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(?:like|man|bro|literally|basically|honestly|probably|maybe|yeah|yep|definitely|totally|actually)\b", " ", cleaned, flags=re.I)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip(" ,.;:-")
 
@@ -694,10 +885,23 @@ def _understand_and_extract_offline(
 ) -> dict[str, Any]:
     """
     Smarter offline NLP stage:
+    0. Recovers garbled / STT-misheard words to their most likely domain match,
+       and gracefully rejects pure incomprehensible gibberish.
     1. Detects if user wants to skip/lighten existing activities.
     2. Splits into clauses & drops commentary/venting/negated clauses.
     3. Extracts ONLY genuine actionable tasks with clean titles & deduplication.
     """
+    recovered_text, correction_notes = _recover_incomprehensible_words(transcript)
+    if _is_incomprehensible_gibberish(recovered_text):
+        return {
+            "cleaned_intent": "Input sounded unclear or incomprehensible — please repeat what you'd like to schedule.",
+            "wants_lighter_day": False,
+            "suggested_events_to_drop": [],
+            "tasks": [],
+            "word_corrections": correction_notes,
+        }
+
+    transcript = recovered_text
     lower_full = transcript.lower()
     wants_lighter_day = any(re.search(pat, lower_full) for pat in LIGHTEN_DAY_PATTERNS)
 
@@ -740,11 +944,29 @@ def _understand_and_extract_offline(
         if len(cleaned_check) < 3:
             continue
 
+        # Never turn distress / self-harm phrases into tasks
+        if any(pat.search(raw) for pat in DISTRESS_PATTERNS):
+            continue
+
         # Filter out venting / commentary / emotional reflections
         if any(re.search(pat, cleaned_check, re.IGNORECASE) for pat in NON_TASK_COMMENTARY_PATTERNS):
             continue
 
-        # Filter out negated "don't want to do activities" clauses
+        # Detect explicit "skip / cancel / drop <event>" targeting an existing calendar event
+        skip_match = re.search(r"\b(?:skip|cancel|drop|remove|delete)\s+(.+)", raw, flags=re.IGNORECASE)
+        if skip_match:
+            target_phrase = skip_match.group(1).lower()
+            for ev in existing_events:
+                ev_low = ev["title"].lower()
+                if any(tok in ev_low for tok in re.findall(r"[a-z]{4,}", target_phrase)):
+                    if ev["title"] not in suggested_drops:
+                        suggested_drops.append(ev["title"])
+                        wants_lighter_day = True
+            continue
+
+        # Filter out negated tasks ("don't need to go to the gym") & lighten-day clauses
+        if any(pat.search(raw) for pat in NEGATED_TASK_PATTERNS):
+            continue
         if any(re.search(pat, raw.lower()) for pat in LIGHTEN_DAY_PATTERNS):
             continue
 
@@ -823,6 +1045,16 @@ def _understand_and_extract_offline(
                     fixed = True
                     part = (part[: at_match.start()] + part[at_match.end() :]).strip()
 
+        # Time-of-day window preference: "in the evening", "tonight", "after lunch", "in the morning"
+        preferred_window: tuple[int, int] | None = None
+        low_part = part.lower()
+        if any(p in low_part for p in ("in the evening", "this evening", "tonight", "at night")):
+            preferred_window = (18 * 60, 22 * 60)
+        elif any(p in low_part for p in ("in the afternoon", "this afternoon", "after lunch")):
+            preferred_window = (13 * 60 + 30, 18 * 60)
+        elif any(p in low_part for p in ("in the morning", "this morning")):
+            preferred_window = (8 * 60, 12 * 60 + 30)
+
         title = _normalize_clean_title(part)
         if not title or len(title) < 3:
             continue
@@ -852,6 +1084,7 @@ def _understand_and_extract_offline(
                 "priority": priority,
                 "fixed": fixed,
                 "deadline": deadline,
+                "preferred_window": preferred_window,
                 "notes": f"Deadline {deadline}" if deadline else "",
                 "source": "ai",
             }
@@ -872,6 +1105,7 @@ def _understand_and_extract_offline(
         "wants_lighter_day": wants_lighter_day,
         "suggested_events_to_drop": suggested_drops,
         "tasks": tasks,
+        "word_corrections": correction_notes,
     }
 
 
@@ -1080,6 +1314,73 @@ Scheduling & Realism Logic:
 
 
 # ---------------------------------------------------------------------------
+# Resolve Existing Events to Cancel / Remove from Timetable
+# ---------------------------------------------------------------------------
+CANCEL_ALL_PATTERNS = [
+    re.compile(r"\bcancel\s+(?:everything|all|the\s+whole\s+schedule|my\s+schedule|today'?s\s+schedule|today)\b", re.I),
+    re.compile(r"\bclear\s+(?:everything|all|my\s+schedule|the\s+schedule|my\s+day|today)\b", re.I),
+    re.compile(r"\bskip\s+(?:everything|all|today'?s\s+classes|all\s+my\s+classes)\b", re.I),
+    re.compile(r"\bdrop\s+(?:everything|all)\b", re.I),
+    re.compile(r"\b(?:only|just)\s+(?:want\s+to\s+|wanna\s+)?(?:do\s+|have\s+|put\s+)?(?:a\s+)?(?:gym|workout|rest|sleep|relax)\b", re.I),
+    re.compile(r"\bnothing\s+(?:else\s+)?(?:except|besides|but)\b", re.I),
+]
+
+
+def _resolve_events_to_cancel(
+    transcript: str,
+    wants_lighter_day: bool,
+    suggested_events_to_drop: list[str],
+    existing_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Match AI drop suggestions or 'cancel everything' intent to actual existing calendar events."""
+    if not existing_events:
+        return []
+
+    cancel_all = any(pat.search(transcript) for pat in CANCEL_ALL_PATTERNS)
+    if cancel_all:
+        return [
+            {
+                "id": ev.get("id", ""),
+                "title": ev["title"],
+                "start_time": ev["start_time"],
+                "end_time": ev["end_time"],
+                "category": ev.get("category", "personal"),
+            }
+            for ev in existing_events
+            if ev.get("id")
+        ]
+
+    if not wants_lighter_day and not suggested_events_to_drop:
+        return []
+
+    matched: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for drop_name in suggested_events_to_drop:
+        drop_low = drop_name.lower().strip()
+        if not drop_low:
+            continue
+        for ev in existing_events:
+            ev_id = ev.get("id")
+            if not ev_id or ev_id in seen_ids:
+                continue
+            ev_low = ev["title"].lower()
+            if drop_low in ev_low or ev_low in drop_low or any(
+                tok in ev_low for tok in re.findall(r"[a-z]{4,}", drop_low)
+            ):
+                seen_ids.add(ev_id)
+                matched.append(
+                    {
+                        "id": ev_id,
+                        "title": ev["title"],
+                        "start_time": ev["start_time"],
+                        "end_time": ev["end_time"],
+                        "category": ev.get("category", "personal"),
+                    }
+                )
+    return matched
+
+
+# ---------------------------------------------------------------------------
 # Main Entry Point: generate_plan
 # ---------------------------------------------------------------------------
 def generate_plan(
@@ -1091,8 +1392,9 @@ def generate_plan(
     vocal_tone_override: dict[str, Any] | None = None,
     now: datetime | None = None,
     plan_from_override: str | None = None,
+    force_offline: bool = False,
 ) -> dict[str, Any]:
-    """Run full AI pipeline (Gemini 2-stage reasoning -> deterministic validator) with upgraded offline fallback."""
+    """Run full AI pipeline (Gemini 2-stage reasoning -> deterministic validator) with timeout & offline fallback."""
     now = now or datetime.now()
     transcript = transcript.strip()
     if not transcript:
@@ -1118,18 +1420,21 @@ def generate_plan(
     mood_analysis: dict[str, Any] = vocal_tone_override or analyze_mood_local(transcript)
     proposed_tasks: list[dict[str, Any]] = []
 
-    if api_key and not api_key.startswith("your_"):
+    if not force_offline and api_key and not api_key.startswith("your_"):
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(
+            _run_gemini_pipeline,
+            transcript=transcript,
+            target_date_str=target_date_str,
+            existing_events=existing_events,
+            free_slots=free_slots,
+            settings=settings,
+            api_key=api_key,
+            now=now,
+            vocal_tone_override=vocal_tone_override,
+        )
         try:
-            model_used, ai_out = _run_gemini_pipeline(
-                transcript=transcript,
-                target_date_str=target_date_str,
-                existing_events=existing_events,
-                free_slots=free_slots,
-                settings=settings,
-                api_key=api_key,
-                now=now,
-                vocal_tone_override=vocal_tone_override,
-            )
+            model_used, ai_out = future.result(timeout=GEMINI_PIPELINE_TIMEOUT_SEC)
             cleaned_intent = ai_out["cleaned_intent"]
             wants_lighter_day = ai_out["wants_lighter_day"]
             suggested_events_to_drop = ai_out["suggested_events_to_drop"]
@@ -1138,30 +1443,52 @@ def generate_plan(
             ai_summary = ai_out["ai_summary"]
             suggestions = ai_out["suggestions"]
             engine = "gemini"
+        except FuturesTimeoutError:
+            future.cancel()
+            fallback_reason = (
+                f"Gemini took longer than {int(GEMINI_PIPELINE_TIMEOUT_SEC)}s — switched to fast offline smart planner."
+            )
         except Exception as exc:
             fallback_reason = f"Gemini API error ({type(exc).__name__}: {str(exc)[:140]}); used offline smart planner."
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+    elif force_offline:
+        fallback_reason = "Running fast offline smart planner."
     else:
         fallback_reason = "Add GEMINI_API_KEY in .env or Settings to enable Gemini AI (running offline smart planner)."
 
+    word_corrections: list[str] = []
     if engine == "fallback":
         offline_out = _understand_and_extract_offline(transcript, existing_events)
         cleaned_intent = offline_out["cleaned_intent"]
         wants_lighter_day = offline_out["wants_lighter_day"]
         suggested_events_to_drop = offline_out["suggested_events_to_drop"]
+        word_corrections = offline_out.get("word_corrections", [])
+        events_to_cancel = _resolve_events_to_cancel(
+            transcript, wants_lighter_day, suggested_events_to_drop, existing_events
+        )
+        cancel_ids = {ev["id"] for ev in events_to_cancel if ev.get("id")}
+        effective_existing = [ev for ev in existing_events if ev.get("id") not in cancel_ids]
         proposed_tasks = auto_fit_tasks(
             offline_out["tasks"],
-            existing_events=existing_events,
+            existing_events=effective_existing,
             target_date_str=target_date_str,
             settings=settings,
             mood_analysis=mood_analysis,
             now=now,
             plan_from_override=plan_from_override,
         )
+    else:
+        events_to_cancel = _resolve_events_to_cancel(
+            transcript, wants_lighter_day, suggested_events_to_drop, existing_events
+        )
+        cancel_ids = {ev["id"] for ev in events_to_cancel if ev.get("id")}
+        effective_existing = [ev for ev in existing_events if ev.get("id") not in cancel_ids]
 
-    # Stage 3: Deterministic realism math validation (never lets an invalid overlap slip through!)
+    # Stage 3: Deterministic realism math validation against remaining (non-cancelled) events
     validation = validate_plan(
         proposed_items=proposed_tasks,
-        existing_events=existing_events,
+        existing_events=effective_existing,
         target_date_str=target_date_str,
         settings=settings,
         now=now,
@@ -1217,6 +1544,8 @@ def generate_plan(
     validation["cleaned_intent"] = cleaned_intent
     validation["wants_lighter_day"] = wants_lighter_day
     validation["suggested_events_to_drop"] = suggested_events_to_drop
+    validation["events_to_cancel"] = events_to_cancel
+    validation["word_corrections"] = word_corrections
     validation["mood_analysis"] = mood_analysis
     validation["ai_summary"] = ai_summary
     validation["suggestions"] = suggestions[:3]

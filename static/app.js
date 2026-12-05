@@ -30,8 +30,12 @@ const state = {
   geminiModel: "gemini-2.5-flash",
   geminiUserKey: localStorage.getItem("v2w_gemini_key") || "",
   planFromOverride: localStorage.getItem("v2w_plan_from") || "",
+  engineMode: localStorage.getItem("v2w_engine_mode") || "gemini",
+  calendarView: localStorage.getItem("v2w_calendar_view") || "day",
+  rangeEventsByDate: {},
   review: null,
   deferredTomorrow: [],
+  selectedCancelIds: new Set(),
   recorder: null,
 };
 
@@ -143,6 +147,49 @@ function initTheme() {
     const current = document.documentElement.getAttribute("data-theme");
     applyTheme(current === "dark" ? "light" : "dark");
   });
+
+  initViewMode();
+}
+
+/* ---------- Web View vs Phone View Switcher ---------- */
+
+function setPhoneTab(tabName) {
+  const valid = ["voice", "calendar", "stats"].includes(tabName) ? tabName : "voice";
+  document.body.setAttribute("data-active-phone-tab", valid);
+  document.querySelectorAll(".phone-tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === valid);
+  });
+}
+
+function applyViewMode(mode) {
+  const isPhone = mode === "phone";
+  document.body.classList.toggle("phone-view", isPhone);
+  localStorage.setItem("v2w_view_mode", isPhone ? "phone" : "web");
+  $("view-web-btn")?.classList.toggle("active", !isPhone);
+  $("view-phone-btn")?.classList.toggle("active", isPhone);
+  $("phone-bottom-nav")?.classList.toggle("hidden", !isPhone);
+  if (isPhone && !document.body.getAttribute("data-active-phone-tab")) {
+    setPhoneTab("voice");
+  }
+}
+
+function initViewMode() {
+  const saved = localStorage.getItem("v2w_view_mode") || "web";
+  setPhoneTab("voice");
+  applyViewMode(saved);
+
+  $("view-web-btn")?.addEventListener("click", () => {
+    applyViewMode("web");
+    showToast("🖥️ Switched to Web View");
+  });
+  $("view-phone-btn")?.addEventListener("click", () => {
+    applyViewMode("phone");
+    showToast("📱 Switched to Phone View");
+  });
+
+  document.querySelectorAll(".phone-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setPhoneTab(btn.dataset.tab));
+  });
 }
 
 function updateAiStatusChip() {
@@ -186,13 +233,78 @@ async function init() {
   }
 }
 
-/* ---------- Day Navigation ---------- */
+/* ---------- Day / Week / Month Navigation ---------- */
+
+function shiftMonthIso(isoDate, deltaMonths) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(y, m - 1 + deltaMonths, 1);
+  const lastDay = new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate();
+  const clamped = Math.min(d, lastDay);
+  const res = new Date(dt.getFullYear(), dt.getMonth(), clamped);
+  return `${res.getFullYear()}-${String(res.getMonth() + 1).padStart(2, "0")}-${String(res.getDate()).padStart(2, "0")}`;
+}
+
+function getWeekRange(isoDate) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  const dow = (dt.getDay() + 6) % 7; // Mon=0..Sun=6
+  const start = shiftIsoDate(isoDate, -dow);
+  const end = shiftIsoDate(start, 6);
+  return { start, end };
+}
+
+function getMonthGridRange(isoDate) {
+  const [y, m] = isoDate.split("-").map(Number);
+  const firstIso = `${y}-${String(m).padStart(2, "0")}-01`;
+  const firstDate = new Date(y, m - 1, 1);
+  const startOffset = (firstDate.getDay() + 6) % 7; // Mon=0..Sun=6
+  const gridStart = shiftIsoDate(firstIso, -startOffset);
+  const gridEnd = shiftIsoDate(gridStart, 41); // 6 weeks = 42 cells
+  return { start: gridStart, end: gridEnd, year: y, month: m };
+}
+
+function setCalendarView(view) {
+  const valid = ["day", "week", "month"].includes(view) ? view : "day";
+  state.calendarView = valid;
+  localStorage.setItem("v2w_calendar_view", valid);
+
+  $("nav-cal-day")?.classList.toggle("active", valid === "day");
+  $("nav-cal-week")?.classList.toggle("active", valid === "week");
+  $("nav-cal-month")?.classList.toggle("active", valid === "month");
+
+  $("timeline-scroll")?.classList.toggle("hidden", valid !== "day");
+  $("week-view-grid")?.classList.toggle("hidden", valid !== "week");
+  $("month-view-wrap")?.classList.toggle("hidden", valid !== "month");
+
+  renderActiveCalendarView();
+}
 
 function bindNavigation() {
-  $("nav-today").addEventListener("click", () => loadDay(state.today));
-  $("nav-tomorrow").addEventListener("click", () => loadDay(state.tomorrow));
-  $("prev-day-btn").addEventListener("click", () => loadDay(shiftIsoDate(state.activeDate, -1)));
-  $("next-day-btn").addEventListener("click", () => loadDay(shiftIsoDate(state.activeDate, 1)));
+  $("nav-cal-day")?.addEventListener("click", () => setCalendarView("day"));
+  $("nav-cal-week")?.addEventListener("click", () => setCalendarView("week"));
+  $("nav-cal-month")?.addEventListener("click", () => setCalendarView("month"));
+  $("jump-today-btn")?.addEventListener("click", () => loadDay(state.today));
+
+  $("prev-day-btn").addEventListener("click", () => {
+    if (state.calendarView === "week") {
+      loadDay(shiftIsoDate(state.activeDate, -7));
+    } else if (state.calendarView === "month") {
+      loadDay(shiftMonthIso(state.activeDate, -1));
+    } else {
+      loadDay(shiftIsoDate(state.activeDate, -1));
+    }
+  });
+
+  $("next-day-btn").addEventListener("click", () => {
+    if (state.calendarView === "week") {
+      loadDay(shiftIsoDate(state.activeDate, 7));
+    } else if (state.calendarView === "month") {
+      loadDay(shiftMonthIso(state.activeDate, 1));
+    } else {
+      loadDay(shiftIsoDate(state.activeDate, 1));
+    }
+  });
+
   $("date-picker").addEventListener("change", (e) => {
     if (e.target.value) loadDay(e.target.value);
   });
@@ -222,9 +334,6 @@ function bindNavigation() {
 async function loadDay(isoDate) {
   state.activeDate = isoDate;
   $("date-picker").value = isoDate;
-  $("nav-today").classList.toggle("active", isoDate === state.today);
-  $("nav-tomorrow").classList.toggle("active", isoDate === state.tomorrow);
-  $("timeline-heading").textContent = `📅 ${formatReadableDate(isoDate)}`;
   $("orb-heading").textContent = `What's your plan for ${shortDayWord(isoDate)}?`;
 
   const qs = state.planFromOverride
@@ -239,15 +348,122 @@ async function loadDay(isoDate) {
   state.totalAwakeMinutes = data.total_awake_minutes || 840;
   state.freeSlots = data.free_slots || [];
 
-  if (data.counts) {
-    $("count-today").textContent = data.counts[state.today] ?? 0;
-    $("count-tomorrow").textContent = data.counts[state.tomorrow] ?? 0;
-  }
-
   syncSettingsInputs();
   renderMetricsAndGauge();
-  renderTimeline();
   renderObsidianChecklist();
+  setCalendarView(state.calendarView);
+}
+
+async function renderActiveCalendarView() {
+  const iso = state.activeDate;
+  if (!iso) return;
+
+  if (state.calendarView === "day") {
+    $("timeline-heading").textContent = `📅 ${formatReadableDate(iso)}`;
+    renderTimeline();
+    return;
+  }
+
+  if (state.calendarView === "week") {
+    const { start, end } = getWeekRange(iso);
+    const sFmt = new Date(start + "T00:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const eFmt = new Date(end + "T00:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    $("timeline-heading").textContent = `📅 Week of ${sFmt} – ${eFmt}`;
+
+    const rangeData = await api(`/api/events/range?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
+    state.rangeEventsByDate = rangeData.events_by_date || {};
+    renderWeekView(start);
+    return;
+  }
+
+  if (state.calendarView === "month") {
+    const { start, end, year, month } = getMonthGridRange(iso);
+    const monthLabel = new Date(year, month - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    $("timeline-heading").textContent = `📅 ${monthLabel}`;
+
+    const rangeData = await api(`/api/events/range?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
+    state.rangeEventsByDate = rangeData.events_by_date || {};
+    renderMonthView(start, month);
+  }
+}
+
+window.openDayFromOverview = async function(isoDate) {
+  state.calendarView = "day";
+  localStorage.setItem("v2w_calendar_view", "day");
+  await loadDay(isoDate);
+};
+
+function renderWeekView(weekStartIso) {
+  const grid = $("week-view-grid");
+  if (!grid) return;
+  const dows = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  let html = "";
+
+  for (let i = 0; i < 7; i++) {
+    const iso = shiftIsoDate(weekStartIso, i);
+    const dayNum = Number(iso.split("-")[2]);
+    const evs = state.rangeEventsByDate[iso] || [];
+    const isToday = iso === state.today;
+    const isActive = iso === state.activeDate;
+
+    const cards = evs.length
+      ? evs.map((ev) => `
+          <div
+            class="week-event-chip ${ev.source === "ai" ? "source-ai" : ""} ${ev.completed ? "completed" : ""}"
+            onclick="openDayFromOverview('${esc(iso)}')"
+            title="${esc(ev.title)} (${esc(ev.start_time)}–${esc(ev.end_time)})"
+          >
+            <span class="week-event-time">${esc(ev.start_time)}</span>
+            <span class="week-event-title">${esc(ev.title)}</span>
+          </div>
+        `).join("")
+      : `<div class="week-empty-hint">Free</div>`;
+
+    html += `
+      <div class="week-col ${isToday ? "is-today" : ""} ${isActive ? "is-active" : ""}">
+        <div class="week-col-head" onclick="openDayFromOverview('${esc(iso)}')" title="Open Day View">
+          <span class="week-col-dow">${dows[i]}</span>
+          <span class="week-col-num">${dayNum}</span>
+        </div>
+        ${cards}
+      </div>
+    `;
+  }
+  grid.innerHTML = html;
+}
+
+function renderMonthView(gridStartIso, activeMonth) {
+  const grid = $("month-view-grid");
+  if (!grid) return;
+  let html = "";
+
+  for (let i = 0; i < 42; i++) {
+    const iso = shiftIsoDate(gridStartIso, i);
+    const [_, mStr, dStr] = iso.split("-");
+    const isOtherMonth = Number(mStr) !== activeMonth;
+    const isToday = iso === state.today;
+    const isActive = iso === state.activeDate;
+    const evs = state.rangeEventsByDate[iso] || [];
+
+    const pills = evs.slice(0, 2).map((ev) => `
+      <div class="month-pill ${ev.source === "ai" ? "source-ai" : ""}" title="${esc(ev.title)}">
+        ${esc(ev.start_time)} ${esc(ev.title)}
+      </div>
+    `).join("");
+    const extra = evs.length > 2 ? `<div class="month-more">+${evs.length - 2} more</div>` : "";
+
+    html += `
+      <div
+        class="month-cell ${isOtherMonth ? "other-month" : ""} ${isToday ? "is-today" : ""} ${isActive ? "is-active" : ""}"
+        onclick="openDayFromOverview('${esc(iso)}')"
+      >
+        <div class="month-cell-num">${Number(dStr)}</div>
+        ${pills}
+        ${extra}
+      </div>
+    `;
+  }
+  grid.innerHTML = html;
 }
 
 /* ---------- Wake-Up & Sleep Controls ---------- */
@@ -533,26 +749,57 @@ function bindVoiceOrbAndPlanner() {
       }
     },
     onAudioReady: async (audioBlob, previewText) => {
-      setOrbVisualState("thinking", "Sending voice to Gemini AI for transcription, tone & realism check…");
+      const useOffline = state.engineMode === "offline";
+      setOrbVisualState(
+        "thinking",
+        useOffline
+          ? "Transcribing locally with Whisper & running Offline Smart Engine…"
+          : "Sending voice to Gemini AI for transcription, tone & realism check…"
+      );
+      const loader = startProcessingOverlay({
+        title: useOffline ? "Running Offline Voice Pipeline…" : "Processing your voice note…",
+        stages: useOffline
+          ? [
+              "Transcribing locally with faster-whisper…",
+              "Running offline NLP & timetable scheduler…",
+            ]
+          : [
+              "Uploading & transcribing your voice…",
+              "Detecting mood, energy & intent…",
+              "Checking timetable & slotting tasks…",
+            ],
+        onForceOffline: !useOffline && previewText
+          ? async () => {
+              stopProcessingOverlay();
+              $("transcript-input").value = previewText;
+              await triggerGeneratePlan({ forceOffline: true });
+            }
+          : null,
+      });
       try {
         const result = await state.recorder.transcribeAudioBlob(audioBlob, {
           filename: "voice_plan.webm",
-          geminiApiKey: state.geminiUserKey || null,
+          geminiApiKey: useOffline ? null : (state.geminiUserKey || null),
           modelSize: "base",
           autoPlan: true,
           targetDate: state.activeDate,
           planFromOverride: state.planFromOverride || null,
+          forceOffline: useOffline,
         });
+        if (loader.aborted) return;
+        stopProcessingOverlay();
         if (result.transcript) $("transcript-input").value = result.transcript;
         setOrbVisualState("idle", `Transcribed via ${result.engine}${result.warning ? ` (${result.warning})` : ""}`);
         if (result.plan) {
           openReviewModal(result.plan);
         }
       } catch (err) {
+        if (loader.aborted) return;
+        stopProcessingOverlay();
         setOrbVisualState("idle", `Voice model note: ${err.message} — planning from live text.`);
         if (previewText) {
           $("transcript-input").value = previewText;
-          await triggerGeneratePlan();
+          await triggerGeneratePlan({ forceOffline: true });
         }
       }
     },
@@ -569,20 +816,34 @@ function bindVoiceOrbAndPlanner() {
   $("audio-file-input").addEventListener("change", async () => {
     const file = $("audio-file-input").files[0];
     if (!file) return;
-    setOrbVisualState("thinking", `Transcribing ${file.name} with Gemini Audio…`);
+    const useOffline = state.engineMode === "offline";
+    setOrbVisualState("thinking", useOffline ? `Transcribing ${file.name} locally…` : `Transcribing ${file.name} with Gemini Audio…`);
+    startProcessingOverlay({
+      title: `Transcribing ${file.name}…`,
+      stages: useOffline
+        ? ["Running local faster-whisper…", "Fitting tasks with offline logic…"]
+        : [
+            "Analyzing audio & vocal tone…",
+            "Extracting actionable tasks…",
+            "Checking timetable & realism…",
+          ],
+    });
     try {
       const result = await state.recorder.transcribeAudioBlob(file, {
         filename: file.name,
-        geminiApiKey: state.geminiUserKey || null,
+        geminiApiKey: useOffline ? null : (state.geminiUserKey || null),
         modelSize: "base",
         autoPlan: true,
         targetDate: state.activeDate,
         planFromOverride: state.planFromOverride || null,
+        forceOffline: useOffline,
       });
+      stopProcessingOverlay();
       $("transcript-input").value = result.transcript || "";
       setOrbVisualState("idle", `Transcribed ${file.name} via ${result.engine}`);
       if (result.plan) openReviewModal(result.plan);
     } catch (err) {
+      stopProcessingOverlay();
       setOrbVisualState("idle", `Audio error: ${err.message}`);
     } finally {
       $("audio-file-input").value = "";
@@ -608,14 +869,104 @@ function bindVoiceOrbAndPlanner() {
     triggerGeneratePlan();
   });
 
-  $("generate-plan-btn").addEventListener("click", triggerGeneratePlan);
+  // Engine mode switcher (Gemini Flash API vs Offline Logic)
+  function syncEngineModeUI() {
+    const isOffline = state.engineMode === "offline";
+    $("mode-gemini-btn")?.classList.toggle("active", !isOffline);
+    $("mode-offline-btn")?.classList.toggle("active", isOffline);
+    $("orb-status").textContent = isOffline
+      ? "Offline Logic Mode — instant local NLP & timetable planning (no API calls)."
+      : "Gemini Flash Mode — cloud voice transcription, tone sensing & AI realism check.";
+  }
+
+  $("mode-gemini-btn")?.addEventListener("click", () => {
+    state.engineMode = "gemini";
+    localStorage.setItem("v2w_engine_mode", "gemini");
+    syncEngineModeUI();
+    showToast("✨ Switched to Gemini Flash API mode");
+  });
+
+  $("mode-offline-btn")?.addEventListener("click", () => {
+    state.engineMode = "offline";
+    localStorage.setItem("v2w_engine_mode", "offline");
+    syncEngineModeUI();
+    showToast("⚡ Switched to Fast Offline Logic mode");
+  });
+
+  syncEngineModeUI();
+
+  $("generate-plan-btn").addEventListener("click", () => triggerGeneratePlan());
 }
 
-async function triggerGeneratePlan() {
+let _processingTimer = null;
+let _activeLoader = null;
+
+function startProcessingOverlay({ title, stages = [], onForceOffline = null } = {}) {
+  stopProcessingOverlay();
+  const overlay = $("processing-overlay");
+  const titleEl = $("processing-title");
+  const stageEl = $("processing-stage");
+  const barEl = $("processing-bar");
+  const timerEl = $("processing-timer");
+  const offlineBtn = $("processing-offline-btn");
+
+  const token = { aborted: false };
+  _activeLoader = token;
+
+  titleEl.textContent = title || "Processing your plan…";
+  stageEl.textContent = stages[0] || "Analyzing your request…";
+  barEl.style.width = "14%";
+  timerEl.textContent = "0s elapsed";
+
+  if (onForceOffline) {
+    offlineBtn.classList.add("hidden");
+    offlineBtn.onclick = () => {
+      token.aborted = true;
+      onForceOffline();
+    };
+  } else {
+    offlineBtn.classList.add("hidden");
+    offlineBtn.onclick = null;
+  }
+
+  overlay.classList.remove("hidden");
+  const startedAt = Date.now();
+
+  _processingTimer = setInterval(() => {
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    timerEl.textContent = `${elapsedSec}s elapsed`;
+    const pct = Math.min(92, 14 + elapsedSec * 7);
+    barEl.style.width = `${pct}%`;
+
+    if (stages.length > 1) {
+      const idx = Math.min(stages.length - 1, Math.floor(elapsedSec / 3));
+      stageEl.textContent = stages[idx];
+    }
+    if (elapsedSec >= 4 && onForceOffline) {
+      offlineBtn.classList.remove("hidden");
+    }
+  }, 500);
+
+  return token;
+}
+
+function stopProcessingOverlay() {
+  if (_processingTimer) {
+    clearInterval(_processingTimer);
+    _processingTimer = null;
+  }
+  const barEl = $("processing-bar");
+  if (barEl) barEl.style.width = "100%";
+  const overlay = $("processing-overlay");
+  if (overlay) overlay.classList.add("hidden");
+}
+
+async function triggerGeneratePlan({ forceOffline = null } = {}) {
   if (state.recorder && state.recorder.isRecording) {
     state.recorder.stop();
     return;
   }
+  const useOffline = forceOffline !== null ? forceOffline : state.engineMode === "offline";
   const transcript = $("transcript-input").value.trim();
   if (!transcript) {
     showToast("Tap the orb to speak or type your plan first.");
@@ -623,18 +974,58 @@ async function triggerGeneratePlan() {
   }
 
   $("generate-plan-btn").disabled = true;
-  setOrbVisualState("thinking", `Gemini AI is evaluating realism against ${shortDayWord()}'s free slots…`);
+  setOrbVisualState(
+    "thinking",
+    useOffline
+      ? `Running fast offline logic for ${shortDayWord()}…`
+      : `Gemini AI is evaluating realism against ${shortDayWord()}'s free slots…`
+  );
+
+  const controller = new AbortController();
+  let timedOutToOffline = false;
+  const timeoutId = !useOffline
+    ? setTimeout(() => {
+        timedOutToOffline = true;
+        controller.abort();
+      }, 15000)
+    : null;
+
+  const loader = startProcessingOverlay({
+    title: useOffline ? "Running Fast Offline Logic…" : "Planning with Gemini Flash…",
+    stages: useOffline
+      ? ["Extracting tasks & intent locally…", "Fitting into your timetable…"]
+      : [
+          "Understanding your intent & mood…",
+          "Checking existing timetable & free slots…",
+          "Validating realistic schedule & buffers…",
+          "Still waiting on Gemini — will switch to offline mode if slow…",
+        ],
+    onForceOffline: !useOffline
+      ? () => {
+          timedOutToOffline = true;
+          controller.abort();
+        }
+      : null,
+  });
 
   try {
-    const plan = await api("/api/plan/generate", {
+    const res = await fetch("/api/plan/generate", {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         transcript,
         target_date: state.activeDate,
-        gemini_api_key: state.geminiUserKey || null,
+        gemini_api_key: useOffline ? null : (state.geminiUserKey || null),
         plan_from_override: state.planFromOverride || null,
+        force_offline: useOffline,
       }),
     });
+    const plan = await res.json();
+    if (!res.ok) throw new Error(plan.detail || "Could not generate plan");
+
+    if (timeoutId) clearTimeout(timeoutId);
+    stopProcessingOverlay();
     setOrbVisualState(
       "idle",
       plan.engine === "gemini"
@@ -643,6 +1034,13 @@ async function triggerGeneratePlan() {
     );
     openReviewModal(plan);
   } catch (err) {
+    if (timeoutId) clearTimeout(timeoutId);
+    stopProcessingOverlay();
+    if (timedOutToOffline && !useOffline) {
+      showToast("⚡ Gemini took too long — switched to fast offline mode!");
+      $("generate-plan-btn").disabled = false;
+      return triggerGeneratePlan({ forceOffline: true });
+    }
     setOrbVisualState("idle", `Error: ${err.message}`);
     showToast(err.message);
   } finally {
@@ -668,6 +1066,7 @@ function bindReviewModal() {
           tasks: state.review.tasks,
           mood_analysis: state.review.mood_analysis,
           plan_from_override: state.planFromOverride || null,
+          cancel_event_ids: Array.from(state.selectedCancelIds || []),
         }),
       });
       state.review = { ...state.review, ...res };
@@ -682,8 +1081,9 @@ function bindReviewModal() {
     if (!state.review) return;
     const tasks = state.review.tasks || [];
     const deferred = state.deferredTomorrow || [];
-    if (!tasks.length && !deferred.length) {
-      showToast("No tasks to add.");
+    const cancelIds = Array.from(state.selectedCancelIds || []);
+    if (!tasks.length && !deferred.length && !cancelIds.length) {
+      showToast("No changes to apply.");
       return;
     }
 
@@ -694,6 +1094,7 @@ function bindReviewModal() {
           target_date: state.review.target_date,
           tasks,
           deferred_tomorrow: deferred,
+          cancel_event_ids: cancelIds,
           force: false,
           plan_from_override: state.planFromOverride || null,
         }),
@@ -702,9 +1103,14 @@ function bindReviewModal() {
       $("transcript-input").value = "";
       state.review = null;
       state.deferredTomorrow = [];
+      state.selectedCancelIds = new Set();
       await loadDay(state.activeDate);
+      if (document.body.classList.contains("phone-view")) {
+        setPhoneTab("calendar");
+      }
 
       const parts = [];
+      if (res.cancelled_count) parts.push(`cancelled ${res.cancelled_count} event(s)`);
       if (res.added_count) parts.push(`added ${res.added_count} to ${shortDayWord(res.committed_date)}`);
       if (res.deferred_count) parts.push(`scheduled ${res.deferred_count} on Tomorrow`);
       showToast(`🎉 Done — ${parts.join(" & ")}!`);
@@ -717,6 +1123,7 @@ function bindReviewModal() {
 function openReviewModal(plan) {
   state.review = plan;
   state.deferredTomorrow = [];
+  state.selectedCancelIds = new Set((plan.events_to_cancel || []).map((e) => e.id));
   renderReviewModal();
   $("review-modal").classList.remove("hidden");
 }
@@ -731,6 +1138,7 @@ async function revalidateReview() {
         tasks: state.review.tasks,
         mood_analysis: state.review.mood_analysis,
         plan_from_override: state.planFromOverride || null,
+        cancel_event_ids: Array.from(state.selectedCancelIds || []),
       }),
     });
     state.review = { ...state.review, ...res };
@@ -739,6 +1147,16 @@ async function revalidateReview() {
     showToast(err.message);
   }
 }
+
+window.toggleCancelEvent = async function(evId) {
+  if (!state.selectedCancelIds) state.selectedCancelIds = new Set();
+  if (state.selectedCancelIds.has(evId)) {
+    state.selectedCancelIds.delete(evId);
+  } else {
+    state.selectedCancelIds.add(evId);
+  }
+  await revalidateReview();
+};
 
 function renderReviewModal() {
   const r = state.review;
@@ -806,6 +1224,27 @@ function renderReviewModal() {
     conflictsPanel.classList.add("hidden");
   }
 
+  // Events to Cancel / Remove from Timetable
+  const cancelPanel = $("cancel-events-panel");
+  const cancelCandidates = r.events_to_cancel || [];
+  const selectedCancelSet = state.selectedCancelIds || new Set();
+  if (cancelCandidates.length) {
+    cancelPanel.classList.remove("hidden");
+    $("cancel-events-count").textContent = String(selectedCancelSet.size);
+    $("cancel-events-list").innerHTML = cancelCandidates.map((ev) => {
+      const isChecked = selectedCancelSet.has(ev.id);
+      return `
+        <label class="cancel-event-row ${isChecked ? "checked" : ""}">
+          <input type="checkbox" ${isChecked ? "checked" : ""} onchange="toggleCancelEvent('${esc(ev.id)}')" />
+          <span class="cancel-event-title">${esc(ev.title)}</span>
+          <span class="cancel-event-time">${esc(ev.start_time)} – ${esc(ev.end_time)}</span>
+        </label>
+      `;
+    }).join("");
+  } else {
+    cancelPanel.classList.add("hidden");
+  }
+
   // Proposed Tasks List with live Rearrange controls
   const list = $("proposed-tasks-list");
   if (!r.tasks.length) {
@@ -864,10 +1303,17 @@ function renderReviewModal() {
 
   // Commit button state
   const commitBtn = $("commit-plan-btn");
-  const canCommit = (isRealistic && r.tasks.length > 0) || (r.tasks.length === 0 && state.deferredTomorrow.length > 0);
+  const cancelCount = (state.selectedCancelIds || new Set()).size;
+  const canCommit =
+    (isRealistic && r.tasks.length > 0) ||
+    (r.tasks.length === 0 && (state.deferredTomorrow.length > 0 || cancelCount > 0));
   commitBtn.disabled = !canCommit;
-  if (r.tasks.length === 0 && state.deferredTomorrow.length > 0) {
+  if (r.tasks.length === 0 && cancelCount > 0) {
+    commitBtn.textContent = `🧹 Yes, Cancel ${cancelCount} Event(s) from ${shortDayWord(r.target_date)}`;
+  } else if (r.tasks.length === 0 && state.deferredTomorrow.length > 0) {
     commitBtn.textContent = `📅 Schedule ${state.deferredTomorrow.length} Deferred Task(s) on Tomorrow`;
+  } else if (isRealistic && cancelCount > 0) {
+    commitBtn.textContent = `✅ Yes, Cancel ${cancelCount} & Add ${r.tasks.length} Task(s)`;
   } else if (isRealistic) {
     commitBtn.textContent = `✅ Yes, Add ${r.tasks.length} Task(s) to ${shortDayWord(r.target_date)}`;
   } else {
