@@ -1529,7 +1529,7 @@ def generate_plan(
                 f"Gemini took longer than {int(GEMINI_PIPELINE_TIMEOUT_SEC)}s — switched to fast offline smart planner."
             )
         except Exception as exc:
-            fallback_reason = f"Gemini API error ({type(exc).__name__}: {str(exc)[:140]}); used offline smart planner."
+            fallback_reason = "Gemini unavailable. Used offline smart planner."
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
     elif force_offline:

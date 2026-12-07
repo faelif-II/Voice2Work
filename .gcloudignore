@@ -1,0 +1,11 @@
+.git/
+.env*
+data/
+recordings/
+*.mp4
+*.key
+*.pem
+.venv/
+venv/
+__pycache__/
+.pytest_cache/

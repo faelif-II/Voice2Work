@@ -1,5 +1,16 @@
 <div align="center">
 
+## Protect your calendar
+
+For personal use bind to 127.0.0.1 and open http://localhost:8000.
+Keep .env private. For remote hosting set VOICE2WORK_PASSWORD to a long random
+password in your deployment secrets and require HTTPS. Sign in as owner.
+Everyone with that password shares calendar access and can spend the server's
+Gemini quota. Never use the Gemini key as the password. Set the password even
+behind a local reverse proxy. Restart or redeploy after changing secrets.
+Keep credentials out of demo recordings and build uploads.
+
+
 # ⚡ Voice2Work AI
 
 ### **Speak your day. Check realism. Own your schedule.**

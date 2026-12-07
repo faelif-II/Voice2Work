@@ -164,7 +164,7 @@ def test_ics_export_endpoint_valid_rfc5545():
     from fastapi.testclient import TestClient
     from app import app
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
     r_day = client.get("/api/events/export.ics?scope=day&date=2026-12-05")
     assert r_day.status_code == 200
     assert "text/calendar" in r_day.headers.get("content-type", "")
@@ -183,7 +183,7 @@ def test_save_transcript_blocks_path_traversal():
     from fastapi.testclient import TestClient
     from app import app, OUTPUT_DIR
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
     r = client.post("/api/save-transcript", json={"text": "hello world", "filename": "../../evil_escape.txt"})
     assert r.status_code == 200
     saved_name = r.json()["filename"]

@@ -229,7 +229,7 @@ def transcribe_audio(
                 f"Gemini Audio took longer than {int(GEMINI_AUDIO_TIMEOUT_SEC)}s; fell back to local faster-whisper."
             )
         except Exception as exc:
-            warning = f"Gemini Audio failed ({type(exc).__name__}: {str(exc)[:120]}); fell back to local faster-whisper."
+            warning = "Gemini Audio unavailable. Used local transcription."
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 

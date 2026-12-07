@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import secrets
+from fastapi.exceptions import RequestValidationError
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -54,6 +57,41 @@ _reload_env_if_changed()
 
 app = FastAPI(title="Voice2Work AI — Voice-to-Calendar Day Planner")
 store = EventStore(BASE_DIR / "data" / "calendar.json", seed_demo=True)
+
+
+@app.middleware("http")
+async def protect_workspace(request, call_next):
+    # One shared calendar. Require credentials outside a direct local session.
+    host = request.headers.get("host", "").lower()
+    origin = request.headers.get("origin")
+    if origin and origin.lower() not in ("https://" + host, "http://" + host):
+        return Response(status_code=403)
+    if request.headers.get("sec-fetch-site") in ("cross-site", "same-site") and request.method != "GET":
+        return Response(status_code=403)
+
+    password = os.environ.get("VOICE2WORK_PASSWORD", "")
+    if password:
+        expected = b"Basic " + base64.b64encode(("owner:" + password).encode())
+        if not secrets.compare_digest(request.headers.get("authorization", "").encode(), expected):
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Voice2Work"'})
+    else:
+        local_host = re.fullmatch(r"(localhost|127[.]0[.]0[.]1|\[::1\])(:[0-9]+)?", host)
+        peer = request.client.host if request.client else None
+        if not local_host or peer not in ("127.0.0.1", "::1", "testclient") or os.getenv("K_SERVICE"):
+            return Response("Remote access requires VOICE2WORK_PASSWORD.", status_code=403)
+
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    # FastAPI's default validation details may echo the entire submitted body.
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"detail": "Invalid request. Check the required fields and formats."}, status_code=422)
 
 
 def _resolve_gemini_key(user_key: str | None = None) -> str | None:
@@ -588,6 +626,8 @@ async def transcribe_endpoint(
     plan_from_override: str | None = Form(default=None),
     force_offline: bool = Form(default=False),
 ):
+    if model_size not in {"tiny", "base", "small", "medium", "large", "large-v2", "large-v3", "turbo"}:
+        raise HTTPException(status_code=400, detail="Unsupported transcription model.")
     resolved_key = None if force_offline else _resolve_gemini_key(gemini_api_key)
     raw_date = target_date or date.today().isoformat()
     try:
@@ -617,8 +657,8 @@ async def transcribe_endpoint(
             status_code=500,
             detail="No Gemini API key configured and faster-whisper is not installed.",
         )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Transcription failed. Check the audio and service configuration.") from None
 
     if auto_plan and result.get("transcript"):
         settings = store.get_settings()
