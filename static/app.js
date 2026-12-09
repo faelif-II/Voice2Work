@@ -16,6 +16,9 @@ const CATEGORY_ICONS = {
   personal: "✨",
 };
 
+// Older versions kept the key across browser sessions.
+localStorage.removeItem("v2w_gemini_key");
+
 const state = {
   today: "",
   tomorrow: "",
@@ -1737,7 +1740,6 @@ function bindSettingsModal() {
       } else {
         sessionStorage.removeItem("v2w_gemini_key");
       }
-      localStorage.removeItem("v2w_gemini_key"); // clear any legacy persistent key
       localStorage.setItem("v2w_plan_from", overrideTime);
 
       updateAiStatusChip();

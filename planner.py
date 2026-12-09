@@ -1258,7 +1258,10 @@ def _run_gemini_pipeline(
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key.strip())
+    client = genai.Client(
+        api_key=api_key.strip(),
+        http_options=types.HttpOptions(timeout=int(GEMINI_PIPELINE_TIMEOUT_SEC * 1000)),
+    )
     candidates = get_gemini_model_candidates()
 
     existing_json = json.dumps(

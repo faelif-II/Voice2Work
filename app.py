@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import secrets
-from fastapi.exceptions import RequestValidationError
 import os
 import re
+import secrets
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from planner import (
     auto_fit_tasks,
@@ -29,34 +33,70 @@ from storage import (
     parse_time_to_minutes,
     validate_iso_date,
 )
-from transcriber import get_gemini_model_candidates, transcribe_audio
+from transcriber import AudioDurationLimit, get_gemini_model_candidates, transcribe_audio
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 OUTPUT_DIR = BASE_DIR / "recordings"
 OUTPUT_DIR.mkdir(exist_ok=True)
 MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB cap
+MAX_REQUEST_BYTES = 256 * 1024
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
-_env_mtime_cache: float | None = None
-
-
-def _reload_env_if_changed() -> None:
-    global _env_mtime_cache
-    if not ENV_PATH.exists():
-        return
-    try:
-        mtime = ENV_PATH.stat().st_mtime
-    except OSError:
-        return
-    if _env_mtime_cache != mtime:
-        load_dotenv(ENV_PATH, override=True)
-        _env_mtime_cache = mtime
-
-
-_reload_env_if_changed()
+# Environment variables supplied by the deployment take precedence over .env.
+load_dotenv(ENV_PATH, override=False)
 
 app = FastAPI(title="Voice2Work AI — Voice-to-Calendar Day Planner")
 store = EventStore(BASE_DIR / "data" / "calendar.json", seed_demo=True)
+ai_task_lock = asyncio.Lock()
+
+
+async def run_ai_task(function, **kwargs):
+    async with ai_task_lock:
+        return await run_in_threadpool(function, **kwargs)
+
+
+class RequestBodyLimit:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        is_audio = (
+            scope["path"].rstrip("/") == "/api/transcribe"
+            and headers.get("content-type", "").split(";", 1)[0].strip().lower() == "multipart/form-data"
+        )
+        limit = MAX_AUDIO_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES if is_audio else MAX_REQUEST_BYTES
+        detail = "Request body exceeds the size limit."
+        content_length = headers.get("content-length")
+        if content_length is not None:
+            if not content_length.isascii() or not content_length.isdecimal():
+                await JSONResponse({"detail": "Invalid Content-Length."}, status_code=400)(scope, receive, send)
+                return
+            size = content_length.lstrip("0") or "0"
+            if len(size) > len(str(limit)) or int(size) > limit:
+                await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise HTTPException(status_code=413, detail=detail)
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(RequestBodyLimit)
 
 
 @app.middleware("http")
@@ -77,28 +117,32 @@ async def protect_workspace(request, call_next):
     else:
         local_host = re.fullmatch(r"(localhost|127[.]0[.]0[.]1|\[::1\])(:[0-9]+)?", host)
         peer = request.client.host if request.client else None
-        if not local_host or peer not in ("127.0.0.1", "::1", "testclient") or os.getenv("K_SERVICE"):
+        forwarded = any(
+            header in request.headers
+            for header in ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip")
+        )
+        if not local_host or peer not in ("127.0.0.1", "::1", "testclient") or forwarded or os.getenv("K_SERVICE"):
             return Response("Remote access requires VOICE2WORK_PASSWORD.", status_code=403)
 
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     return response
 
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, exc):
     # FastAPI's default validation details may echo the entire submitted body.
-    from fastapi.responses import JSONResponse
     return JSONResponse({"detail": "Invalid request. Check the required fields and formats."}, status_code=422)
 
 
 def _resolve_gemini_key(user_key: str | None = None) -> str | None:
-    """Resolve Gemini API key from request override, OS env, or mtime-cached .env file."""
+    """Use the request's key or the key loaded into the environment at startup."""
     if user_key and user_key.strip():
         return user_key.strip()
-    _reload_env_if_changed()
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key and not env_key.startswith("your_"):
         return env_key
@@ -302,6 +346,7 @@ def _ics_escape(text: str) -> str:
         .replace(";", "\\;")
         .replace(",", "\\,")
         .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
         .replace("\n", "\\n")
     )
 
@@ -458,7 +503,8 @@ async def api_generate_plan(req: PlanGenerateRequest):
     settings = store.get_settings()
     existing = store.list_events(iso_date)
     try:
-        return generate_plan(
+        return await run_ai_task(
+            generate_plan,
             transcript=req.transcript,
             target_date_str=iso_date,
             existing_events=existing,
@@ -645,13 +691,16 @@ async def transcribe_endpoint(
         )
 
     try:
-        result = transcribe_audio(
+        result = await run_ai_task(
+            transcribe_audio,
             audio_bytes=audio_bytes,
             filename=audio.filename or "recording.webm",
             content_type=audio.content_type,
             gemini_api_key=resolved_key,
             model_size=model_size,
         )
+    except AudioDurationLimit:
+        raise HTTPException(status_code=413, detail="Offline transcription supports recordings up to 10 minutes.") from None
     except ImportError:
         raise HTTPException(
             status_code=500,
@@ -663,7 +712,8 @@ async def transcribe_endpoint(
     if auto_plan and result.get("transcript"):
         settings = store.get_settings()
         existing = store.list_events(iso_date)
-        result["plan"] = generate_plan(
+        result["plan"] = await run_ai_task(
+            generate_plan,
             transcript=result["transcript"],
             target_date_str=iso_date,
             existing_events=existing,

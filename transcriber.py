@@ -10,9 +10,11 @@ Stage 1: AI Speech-to-Text & Vocal Tone Analysis.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from itertools import chain
 import mimetypes
 import os
 import tempfile
+from threading import Lock
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,8 @@ GEMINI_AUDIO_TIMEOUT_SEC = float(os.environ.get("GEMINI_AUDIO_TIMEOUT_SEC", "12"
 from pydantic import BaseModel, Field
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+OFFLINE_SAMPLE_RATE = 16000
+MAX_OFFLINE_AUDIO_SECONDS = 600
 FALLBACK_GEMINI_MODELS = [
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
@@ -30,6 +34,11 @@ FALLBACK_GEMINI_MODELS = [
 # Lazy-loaded singleton so server startup stays instant
 _whisper_model = None
 _whisper_model_size = None
+_whisper_model_lock = Lock()
+
+
+class AudioDurationLimit(ValueError):
+    """Offline decoding exceeded the audio duration budget."""
 
 
 class VocalToneSchema(BaseModel):
@@ -67,12 +76,13 @@ def get_gemini_model_candidates(preferred: str | None = None) -> list[str]:
 
 def _get_whisper_model(model_size: str = "base"):
     global _whisper_model, _whisper_model_size
-    if _whisper_model is None or _whisper_model_size != model_size:
-        from faster_whisper import WhisperModel
+    with _whisper_model_lock:
+        if _whisper_model is None or _whisper_model_size != model_size:
+            from faster_whisper import WhisperModel
 
-        _whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        _whisper_model_size = model_size
-    return _whisper_model
+            _whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            _whisper_model_size = model_size
+        return _whisper_model
 
 
 def transcribe_with_whisper(
@@ -81,13 +91,9 @@ def transcribe_with_whisper(
     model_size: str = "base",
     language: str | None = None,
 ) -> dict[str, Any]:
-    suffix = Path(filename).suffix or ".webm"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(audio_bytes)
-        tmp_path = Path(tmp.name)
-
-    try:
-        model = _get_whisper_model(model_size=model_size)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        audio_path = Path(temp_dir) / "recording"
+        audio_path.write_bytes(audio_bytes)
         kwargs: dict[str, Any] = {
             "beam_size": 5,
             "vad_filter": True,
@@ -104,15 +110,22 @@ def transcribe_with_whisper(
         import av
         import numpy as np
 
-        resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=OFFLINE_SAMPLE_RATE)
         chunks = []
-        with av.open(str(tmp_path)) as container:
-            for frame in container.decode(audio=0):
-                for rframe in resampler.resample(frame):
-                    chunks.append(rframe.to_ndarray().reshape(-1))
-        audio_input = np.concatenate(chunks).astype(np.float32) if chunks else str(tmp_path)
+        samples = 0
+        max_samples = OFFLINE_SAMPLE_RATE * MAX_OFFLINE_AUDIO_SECONDS
+        with av.open(str(audio_path)) as container:
+            for frame in chain(container.decode(audio=0), (None,)):
+                for decoded in resampler.resample(frame):
+                    samples += decoded.samples
+                    if samples > max_samples:
+                        raise AudioDurationLimit
+                    chunks.append(decoded.to_ndarray().reshape(-1))
+        if not chunks:
+            raise ValueError("No audio samples to transcribe.")
 
-        segments, info = model.transcribe(audio_input, **kwargs)
+        model = _get_whisper_model(model_size=model_size)
+        segments, info = model.transcribe(np.concatenate(chunks), **kwargs)
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         return {
             "transcript": text,
@@ -120,11 +133,6 @@ def transcribe_with_whisper(
             "detected_language": getattr(info, "language", None),
             "vocal_tone": None,
         }
-    finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
 
 
 def _guess_mime_type(filename: str, content_type: str | None) -> str:
@@ -156,7 +164,10 @@ def transcribe_with_gemini_audio(
     from google.genai import types
 
     mime_type = _guess_mime_type(filename, content_type)
-    client = genai.Client(api_key=api_key.strip())
+    client = genai.Client(
+        api_key=api_key.strip(),
+        http_options=types.HttpOptions(timeout=int(GEMINI_AUDIO_TIMEOUT_SEC * 1000)),
+    )
 
     prompt = (
         "You are Stage 1 (Speech-to-Text) of an AI personal day planner.\n"

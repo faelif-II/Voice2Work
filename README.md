@@ -3,11 +3,12 @@
 ## Protect your calendar
 
 For personal use bind to 127.0.0.1 and open http://localhost:8000.
-Keep .env private. For remote hosting set VOICE2WORK_PASSWORD to a long random
-password in your deployment secrets and require HTTPS. Sign in as owner.
-Everyone with that password shares calendar access and can spend the server's
-Gemini quota. Never use the Gemini key as the password. Set the password even
-behind a local reverse proxy. Restart or redeploy after changing secrets.
+Keep your local .env private. For remote hosting, including behind a reverse
+proxy, set VOICE2WORK_PASSWORD to a long random password in your deployment
+secrets and use HTTPS. The username is owner. Everyone with that password
+shares calendar access and can use the server's Gemini quota.
+Deployment environment variables take precedence over .env. Restart or redeploy
+after changing credentials. Use a separate password from your Gemini key.
 Keep credentials out of demo recordings and build uploads.
 
 
@@ -104,7 +105,7 @@ Voice2Work uses a **single `GEMINI_API_KEY`** for voice recognition (Gemini Audi
    GEMINI_MODEL=gemini-3.5-flash
    ```
 3. Restart/refresh the app—the top-right status pill will turn green (**`Gemini AI Ready`**).
-   > **Privacy note:** `.env` is listed in `.gitignore`, so your personal key is never committed to Git.
+   > **Privacy note:** `.gitignore` excludes `.env` from normal staging. Keep the file local and restart the app after changing the key.
 
 ### Option B — In-App ⚙️ Settings (Great for Shared Demo Laptops)
 1. Click the **⚙️** icon in the top-right corner of the app.
@@ -112,6 +113,8 @@ Voice2Work uses a **single `GEMINI_API_KEY`** for voice recognition (Gemini Audi
 3. Your key is stored only in browser **`sessionStorage`**, so it automatically clears as soon as you close the tab.
 
 > **No API Key?** Leave it blank—Voice2Work automatically runs in **Offline Smart Mode** using local `faster-whisper` (audio) and our upgraded offline NLP planner.
+
+Audio uploads support files up to 25 MiB. Offline transcription supports recordings up to 10 minutes.
 
 ---
 
